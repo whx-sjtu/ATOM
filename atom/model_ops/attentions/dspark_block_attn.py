@@ -27,6 +27,10 @@ read asks the gate once, when it is built. The cast is clamped to the fp8
 range first, since a plain cast turns an out-of-range value into NaN. On
 gfx1250 the 3D Gluon path needs ``shuffled_kv_cache``, which this FLASH-layout
 pool is not, so q stays bf16 there, as everywhere else.
+
+`DSparkGQAWindowBlockAttention` is the causal, sliding-window read of a draft
+trained that way (the released Kimi-K3.1 draft): no fold, each block row its
+own one-query sequence over its own window (`dspark_window_rows`).
 """
 
 from __future__ import annotations
@@ -36,6 +40,11 @@ import logging
 import torch
 from aiter.ops.triton.attention import unified_attention as ua
 from aiter.ops.triton.utils.device_info import get_num_sms
+
+from atom.model_ops.attentions.dspark_window_rows import (
+    fill_window_rows,
+    window_table_cols,
+)
 
 logger = logging.getLogger("atom")
 
@@ -71,13 +80,15 @@ def gluon_takes_pool_dtype_q(
     kv_dtype: torch.dtype,
     softmax_scale: float,
     max_seqlen_k: int,
+    sliding_window: int = 0,
 ) -> bool:
     """Whether aiter's gfx950 Gluon gate accepts this read with q in ``kv_dtype``.
 
     aiter exposes no public form of the gate, so this calls its private
     ``_gfx950_gluon_supported`` on a ``_UAParams`` carrying every field the
-    read fixes for the deployment, as `DSparkGQABlockAttention.__call__`
-    passes it: ``num_query_heads`` is the folded query's. Only
+    read fixes for the deployment, as the read's ``__call__`` passes it:
+    ``num_query_heads`` is the query's as launched (folded, for
+    `DSparkGQABlockAttention`), ``sliding_window`` the kernel's. Only
     ``_UNFIXED_FIELDS`` are ``None``; the optional fields keep aiter's own
     defaults. A missing gate leaves q uncast and says so; a renamed
     or added field raises.
@@ -95,7 +106,7 @@ def gluon_takes_pool_dtype_q(
         softmax_scale=softmax_scale,
         softcap=0,
         causal=True,
-        sliding_window=0,
+        sliding_window=sliding_window,
         max_seqlen_q=1,
         max_seqlen_k=max_seqlen_k,
         num_query_heads=num_query_heads,
@@ -115,6 +126,17 @@ def gluon_takes_pool_dtype_q(
         num_sms=get_num_sms(),
     )
     return bool(supported(params))
+
+
+def _check_pool(read, k_cache, v_cache) -> None:
+    built = (read.block_size, read.num_kv_heads, read.head_size)
+    for name, cache in (("K", k_cache), ("V", v_cache)):
+        if (tuple(cache.shape[1:]), cache.dtype) != (built, read.kv_dtype):
+            raise ValueError(
+                f"the DSpark block read was built for [entries, *{built}] in "
+                f"{read.kv_dtype}, but is bound to a {name} cache of "
+                f"{tuple(cache.shape)} in {cache.dtype}"
+            )
 
 
 def fold_block_queries(
@@ -204,14 +226,7 @@ class DSparkGQABlockAttention:
         """Refuse a pool other than the one this read was built for: the q cast
         was decided for its geometry and dtype, and the read takes both off the
         cache it is handed."""
-        built = (self.block_size, self.num_kv_heads, self.head_size)
-        for name, cache in (("K", k_cache), ("V", v_cache)):
-            if (tuple(cache.shape[1:]), cache.dtype) != (built, self.kv_dtype):
-                raise ValueError(
-                    f"the DSpark block read was built for [entries, *{built}] in "
-                    f"{self.kv_dtype}, but is bound to a {name} cache of "
-                    f"{tuple(cache.shape)} in {cache.dtype}"
-                )
+        _check_pool(self, k_cache, v_cache)
 
     def __call__(
         self,
@@ -255,3 +270,115 @@ class DSparkGQABlockAttention:
             v_descale=v_descale,
         )
         return unfold_block_output(of, q.new_empty(q.shape), hkv)
+
+
+class DSparkGQAWindowBlockAttention:
+    """aiter ``unified_attention`` on each block row as its own causal query
+    over a ``window``-key sliding window.
+
+    Built once per deployment like `DSparkGQABlockAttention`. `prepare`, run
+    outside any recording, writes the rows' tables and key counts into
+    buffers sized for ``max_bs`` requests of ``block_rows`` rows, which every
+    call only slices, so a replay reads that step's rows. A row's table spans
+    at most ``window_table_cols`` entries, so the key bound handed to aiter
+    is that span whatever the context length.
+    """
+
+    def __init__(
+        self,
+        device,
+        max_bs: int,
+        num_heads: int,
+        num_kv_heads: int,
+        block_rows: int,
+        head_size: int,
+        block_size: int,
+        kv_dtype: torch.dtype,
+        softmax_scale: float,
+        window: int,
+    ):
+        self._ua = ua.unified_attention
+        self.window = window
+        self.num_kv_heads = num_kv_heads
+        self.head_size = head_size
+        self.block_size = block_size
+        self.kv_dtype = kv_dtype
+        self.softmax_scale = softmax_scale
+        cols = window_table_cols(window, block_size)
+        self.max_seqlen_k = cols * block_size
+        self.casts_q = kv_dtype.itemsize == 1 and gluon_takes_pool_dtype_q(
+            num_heads,
+            num_kv_heads,
+            head_size,
+            block_size,
+            kv_dtype,
+            softmax_scale,
+            self.max_seqlen_k,
+            sliding_window=window,
+        )
+        self._q_descale = torch.ones(1, dtype=torch.float32, device=device)
+        rows = max_bs * block_rows
+        self._cu_seqlens_q = torch.arange(rows + 1, dtype=torch.int32, device=device)
+        # Entry 0 and one key until the first `prepare`: a read before it
+        # stays inside the pool.
+        self._row_tables = torch.zeros(rows, cols, dtype=torch.int32, device=device)
+        self._row_lens = torch.ones(rows, dtype=torch.int32, device=device)
+
+    def check_cache(self, k_cache, v_cache) -> None:
+        """Refuse a pool other than the one this read was built for."""
+        _check_pool(self, k_cache, v_cache)
+
+    def prepare(
+        self,
+        block_tables,  # [bs, C] entry ids
+        block_positions,  # [bs, T]
+        ctx_lens,  # [bs] keys each request's read may reach
+        scheduled_bs: int,
+    ) -> None:
+        fill_window_rows(
+            block_tables,
+            block_positions,
+            ctx_lens,
+            scheduled_bs,
+            self.window,
+            self.block_size,
+            self._row_tables,
+            self._row_lens,
+        )
+
+    def __call__(
+        self,
+        q,  # [bs * T, HQ, D], request-major; clamped in place when cast to fp8
+        k_cache,  # [entries, E, HKV, D] FLASH layout
+        v_cache,  # [entries, E, HKV, D]
+        k_descale,  # [1] fp32, the pool's per-tensor scale
+        v_descale,  # [1] fp32
+    ) -> torch.Tensor:
+        """Returns the block's attention output, ``[bs * T, HQ, D]`` in q's dtype."""
+        rows = q.shape[0]
+        if self.casts_q:
+            fp8_max = torch.finfo(k_cache.dtype).max
+            q.clamp_(-fp8_max, fp8_max)
+            qr = q.to(k_cache.dtype)
+        else:
+            qr = q.contiguous()
+        out = q.new_empty(q.shape)
+        self._ua(
+            q=qr,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=self._cu_seqlens_q[: rows + 1],
+            max_seqlen_q=1,
+            seqused_k=self._row_lens[:rows],
+            max_seqlen_k=self.max_seqlen_k,
+            softmax_scale=self.softmax_scale,
+            causal=True,
+            window_size=(self.window - 1, 0),
+            block_table=self._row_tables[:rows],
+            softcap=0,
+            q_descale=self._q_descale if self.casts_q else None,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        return out
