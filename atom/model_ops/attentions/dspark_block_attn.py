@@ -45,6 +45,7 @@ from atom.model_ops.attentions.dspark_window_rows import (
     fill_window_rows,
     window_table_cols,
 )
+from atom.spec_decode.dspark_window_ring import fill_ring_rows
 
 logger = logging.getLogger("atom")
 
@@ -342,6 +343,28 @@ class DSparkGQAWindowBlockAttention:
             scheduled_bs,
             self.window,
             self.block_size,
+            self._row_tables,
+            self._row_lens,
+        )
+
+    def prepare_ring(
+        self,
+        row_slots,  # [bs] each request's state slot, -1 for none
+        block_positions,  # [bs, T]
+        avail,  # [bs] first position each ring holds up to the anchor
+        scheduled_bs: int,
+        pages: int,  # ring pages per slot
+    ) -> None:
+        """`prepare` over the window ring (`dspark_window_ring`), whose pages
+        are ``block_size`` tokens."""
+        fill_ring_rows(
+            row_slots,
+            block_positions,
+            avail,
+            scheduled_bs,
+            self.window,
+            self.block_size,
+            pages,
             self._row_tables,
             self._row_lens,
         )

@@ -1126,6 +1126,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_SHARDED_CONTEXT_PROJ": lambda: _flag_env(
         "ATOM_DSPARK_SHARDED_CONTEXT_PROJ", "1"
     ),
+    # The released Kimi-K3.1 sliding-window DSpark draft keeps its KV in a
+    # per-request window ring inside the KDA state slot (checkpointed and
+    # offloaded with the state) instead of a share of every paged block
+    # (`dspark_window_ring`). Off by default.
+    "ATOM_DSPARK_WINDOW_RING": lambda: _flag_env("ATOM_DSPARK_WINDOW_RING", "0"),
     # Kimi-K3 DSpark draft: its MLA layers' BF16 W_K absorb bmm of <= 64 rows per
     # head on gfx950 takes an explicit Triton tile instead of aiter's untuned
     # default. The target's layers keep aiter's. Same output. On by default; 0

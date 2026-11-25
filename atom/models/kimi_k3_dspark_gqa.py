@@ -73,6 +73,11 @@ from atom.models.dspark_draft import (
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
+from atom.spec_decode.dspark_window_ring import (
+    dspark_window_ring,
+    ring_block_slots,
+    ring_window_avail,
+)
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -306,6 +311,9 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
     block_attention_is_mla = False
     kv_pool_spec = DraftKvPoolSpec()
+    # The window ring this draft's KV lives in, or None for the paged pool;
+    # only the sliding-window draft sets one (`dspark_window_ring`).
+    window_ring = None
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
@@ -550,6 +558,16 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
     target_aux_capture_spec = None
 
     def _build_block_attn(self, atom_config, attn):
+        ring = self.window_ring = dspark_window_ring(atom_config)
+        if ring is not None:
+            built = (len(self.layers), attn.num_kv_heads, attn.head_dim)
+            wanted = (ring.layers, ring.kv_heads, ring.head_dim)
+            if built != wanted or ring.window != int(self.config.sliding_window):
+                raise ValueError(
+                    f"the DSpark window ring was sized for (layers, kv heads, "
+                    f"head dim) {wanted} and window {ring.window}, but the draft "
+                    f"built {built} and window {self.config.sliding_window}"
+                )
         return DSparkGQAWindowBlockAttention(
             torch.get_default_device(),
             max_bs=int(atom_config.max_num_seqs),
@@ -557,10 +575,36 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
             num_kv_heads=attn.num_kv_heads,
             block_rows=int(atom_config.speculative_config.num_speculative_tokens),
             head_size=attn.head_dim,
-            block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
-            kv_dtype=draft_kv_dtype(atom_config),
+            block_size=(
+                ring.page_tokens
+                if ring is not None
+                else int(self.kv_pool_spec.entry_tokens(atom_config))
+            ),
+            kv_dtype=ring.kv_dtype if ring is not None else draft_kv_dtype(atom_config),
             softmax_scale=attn.head_dim**-0.5,
             window=int(self.config.sliding_window),
+        )
+
+    def prepare_ring_block(
+        self,
+        row_slots,  # [running_bs] each request's state slot, -1 for none
+        anchors,  # [running_bs] each request's last context position
+        block_positions,  # [running_bs, T]
+        slots,  # [running_bs, T] out: the block rows' ring slots
+        scheduled_bs: int,
+        tags,  # [state slots, R] int32
+        tag_store,  # tags' flat storage, one dump element past them
+    ) -> None:
+        """The block over the window ring: its rows' write slots, their tags
+        cleared (a block row is not a context row), and every row's window cut
+        to what its request's ring holds (`ring_window_avail`)."""
+        ring = self.window_ring
+        ring_block_slots(row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots)
+        dump = tag_store.shape[0] - 1
+        tag_store.index_fill_(0, torch.where(slots >= 0, slots, dump).view(-1), -1)
+        avail = ring_window_avail(tags, row_slots, anchors, ring.window)
+        self._block_attn.prepare_ring(
+            row_slots, block_positions, avail, scheduled_bs, ring.pages
         )
 
     def prepare_paged_block(
