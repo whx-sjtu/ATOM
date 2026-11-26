@@ -131,3 +131,56 @@ def test_a_plan_within_q_reaches_the_kernel(monkeypatch, q_rows):
     cache = torch.zeros(8, RANK + ROPE)
     _layer()._forward_decode(q, cache, _metadata(39 * Q_LEN))
     assert seen == [(q_rows, q_rows)]
+
+
+@pytest.mark.parametrize(
+    "rows, dcp, template, asked",
+    [
+        (43 * 6, True, False, True),  # K5 x 43 requests: past the template
+        (48 * 6, True, False, True),  # K5 x 48 requests
+        (257, True, False, True),
+        (256, True, False, False),  # a fallback within the template's rows
+        (42 * 6, True, True, False),  # K5 x 42 on the template
+        (48 * 6, False, False, False),  # no DCP: every row owns its keys
+    ],
+)
+def test_dcp_decode_past_the_template_asks_for_empty_work_items(
+    monkeypatch, rows, dcp, template, asked
+):
+    """A DCP row owning no keys on a rank gets an empty work item; past the
+    one-row-a-workgroup template a CU holds several, so the decode passes
+    aiter's empty_work_items. Up to the template's rows the call keeps its
+    exact arguments: no empty_work_items keyword at all."""
+    calls = []
+    monkeypatch.setattr(
+        attention_mla, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(
+        attention_mla, "should_use_persistent_mode", lambda **kwargs: True
+    )
+
+    def fake_mla_decode_fwd(q, kv, o, *args, **kwargs):
+        calls.append(kwargs)
+        return None, torch.zeros(q.shape[0], q.shape[1])
+
+    monkeypatch.setattr(attention_mla, "mla_decode_fwd", fake_mla_decode_fwd)
+    layer = _layer()
+    metadata = _metadata(rows)
+    if dcp:
+        layer.dcp_world_size = 8
+        layer.sparse_dcp_metadata_rebuild = True
+        layer.owns_sparse_indexer = True
+        metadata.dcp_sparse_kv_indptr = torch.zeros(rows + 1, dtype=torch.int32)
+        buffers = tuple(torch.zeros(1, dtype=torch.int32) for _ in range(6))
+        layer._sparse_dcp_decode_work_buffers = lambda *a, **k: (
+            buffers,
+            1,
+            template,
+        )
+    q = torch.zeros(rows, HEADS, RANK + ROPE)
+    layer._forward_decode(q, torch.zeros(8, RANK + ROPE), metadata, return_lse=dcp)
+    assert len(calls) == 1
+    if asked:
+        assert calls[0]["empty_work_items"] is True
+    else:
+        assert "empty_work_items" not in calls[0]

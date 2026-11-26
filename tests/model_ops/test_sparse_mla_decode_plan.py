@@ -66,6 +66,7 @@ def runtime():
         "torch": torch,
         "PERSISTENT_WORK_BUFFERS": WORK,
         "_MLA_SPLIT_BUDGET_AUTO": -1,
+        "_SPARSE_DCP_TEMPLATE_MAX_ROWS": 256,
         "_mla_seg_meta_kwargs": dict,
         "envs": SimpleNamespace(
             ATOM_MLA_PAGE_SIZE=1,
@@ -1094,3 +1095,34 @@ def test_native_decode_without_reduce_is_bit_identical(
     torch.testing.assert_close(
         lse[:rows][live], outs[False][1][:rows][live], rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("head_split", [False, True])
+@pytest.mark.parametrize("requests, asked", [(42, False), (43, True), (48, True)])
+def test_k5_verify_past_the_template_asks_for_empty_work_items(
+    runtime, head_split, requests, asked
+):
+    """K5 verifies 6 rows a request: 42 requests are 252 rows, on the
+    one-row-a-workgroup template; 43-48 are 258-288, which the builder plans
+    with aiter's auto split, where a CU holds several items and a row owning no
+    keys on this rank gets an empty one. Only those steps pass aiter's
+    empty_work_items; on the template the call has no such keyword."""
+    runtime["envs"].ATOM_DMLA_MLA_HEAD_SPLIT = head_split
+    rows = 6 * requests
+    _, md, layer = setup(runtime, rows, 6)
+    assert (md.sparse_mtp_dcp_decode_plan is None) == asked
+    selection(md, rows, 1)
+    launch, seen = runtime["mla_decode_fwd"], []
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs)
+        return launch(*args, **kwargs)
+
+    runtime["mla_decode_fwd"] = recording
+    q, kv = torch.randn(rows, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    layer._forward_decode(q, kv, md, return_lse=True)
+    assert len(seen) == 1
+    if asked:
+        assert seen[0]["empty_work_items"] is True
+    else:
+        assert "empty_work_items" not in seen[0]

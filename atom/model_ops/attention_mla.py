@@ -116,6 +116,11 @@ from atom.utils.region_graph import eager_region, prefill_token_graph_capture
 # -- as many parts as the machine has clusters (v1_2_device.cuh:894).
 _MLA_SPLIT_BUDGET_AUTO = -1
 
+# Rows the sparse DCP decode template plans one whole row a workgroup
+# (`AiterMLAMetadataBuilder._sparse_dcp_decode_plan`). Past it the step plans
+# with aiter's auto split, where a CU can hold several work items.
+_SPARSE_DCP_TEMPLATE_MAX_ROWS = 256
+
 _empty_reduce_skip = threading.local()
 
 
@@ -3664,6 +3669,20 @@ class MLAAttention(nn.Module):
                         work_prefix="sparse_mtp_" if is_sparse_mtp else "",
                     )
                 )
+            # A row owning no keys on this rank gets an empty work item (the
+            # decode's DCP merge writes no placeholder key), and aiter's asm
+            # kernel ends a CU's work at its first empty item. The template
+            # gives a workgroup one item; past its rows the auto-split plan puts
+            # several on a CU, so aiter must move the empty ones last and give
+            # them no weight (aiter #7995; ROCm/ATOM#3388). Only then is the
+            # argument passed: up to the template's rows the call is unchanged.
+            decode_kwargs = {}
+            if (
+                decode_work_buffers is not None
+                and not whole_row_items
+                and B > _SPARSE_DCP_TEMPLATE_MAX_ROWS
+            ):
+                decode_kwargs["empty_work_items"] = True
             if head_groups > 1:
                 # Each row's heads as head_groups consecutive rows; o follows q.
                 q = q.view(-1, q.shape[1] // head_groups, q.shape[-1])
@@ -3767,6 +3786,7 @@ class MLAAttention(nn.Module):
                     cp_world_size=cp_world_size,
                     cp_rank=cp_rank,
                     causal=causal,
+                    **decode_kwargs,
                 )
             if head_groups > 1:
                 o = o.view(B, -1, o.shape[-1])
