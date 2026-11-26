@@ -690,6 +690,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # A row-parallel step's front (fused_qkv_a, q/kv norms, the indexer's
     # wq_b) on the rank's rows only; 0 runs it on every row.
+    # Debug (default off): every prefill forward, each rank synchronizes after
+    # the model forward and logs one line "Prefill mem:" with the step's
+    # tokens, the longest context, the wall from the forward's start, torch's
+    # reserved / allocated / peak-allocated bytes and the device's free / total
+    # (torch.cuda.mem_get_info). The synchronize costs overlap; diagnostics only.
+    "ATOM_DEBUG_PREFILL_MEM_LOG": lambda: (
+        os.getenv("ATOM_DEBUG_PREFILL_MEM_LOG", "0") == "1"
+    ),
     "ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT": lambda: (
         os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", "1") == "1"
     ),

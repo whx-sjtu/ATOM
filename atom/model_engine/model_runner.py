@@ -3783,6 +3783,37 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    def _log_prefill_mem(self, batch: ScheduledBatch, t0: float) -> None:
+        """`ATOM_DEBUG_PREFILL_MEM_LOG`: one line per rank and prefill forward,
+        after a synchronize, so the wall covers the model forward's GPU work.
+        Resets torch's peak-allocated counter for the next step."""
+        if batch.is_dummy_run or not get_forward_context().context.is_prefill:
+            return
+        torch.cuda.synchronize()
+        wall_ms = 1e3 * (time.perf_counter() - t0)
+        free, total = torch.cuda.mem_get_info()
+        gib = float(1 << 30)
+        tokens = int(np.sum(batch.num_scheduled_tokens))
+        cached = [int(c) for c in batch.num_cached_tokens]
+        sched = [int(n) for n in batch.num_scheduled_tokens]
+        longest = max((c + n for c, n in zip(cached, sched)), default=0)
+        logger.info(
+            "Prefill mem: rank %d, %d reqs, %d tokens, longest context %d, "
+            "wall %.1f ms, torch reserved %.2f GiB allocated %.2f GiB peak "
+            "%.2f GiB, device free %.2f / %.2f GiB",
+            self.rank,
+            len(sched),
+            tokens,
+            longest,
+            wall_ms,
+            torch.cuda.memory_reserved() / gib,
+            torch.cuda.memory_allocated() / gib,
+            torch.cuda.max_memory_allocated() / gib,
+            free / gib,
+            total / gib,
+        )
+        torch.cuda.reset_peak_memory_stats()
+
     @_profile_runner_stage
     @torch.inference_mode()
     @with_eplb_forward_monitor
@@ -3794,6 +3825,7 @@ class ModelRunner:
         # buffers. Excluding them here leaves no event between a dummy and the
         # following real forward, allowing that real forward's CPU writes to
         # race the dummy's still-pending H2D copies.
+        mem_log_t0 = time.perf_counter() if envs.ATOM_DEBUG_PREFILL_MEM_LOG else None
         self._advance_forward_vars()
         self._gate_staging_reuse()
         (
@@ -3809,6 +3841,8 @@ class ModelRunner:
             self, batch, get_forward_context().spec_decode_metadata
         )
         logits, hidden_states = self.run_model(input_ids, batch)
+        if mem_log_t0 is not None:
+            self._log_prefill_mem(batch, mem_log_t0)
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
