@@ -1131,6 +1131,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # offloaded with the state) instead of a share of every paged block
     # (`dspark_window_ring`). Off by default.
     "ATOM_DSPARK_WINDOW_RING": lambda: _flag_env("ATOM_DSPARK_WINDOW_RING", "0"),
+    # The released Kimi-K3.1 DSpark draft's window-ring read on the FlyDSL
+    # sliding-window GQA kernel (vLLM's KIMI_K3_FLYDSL_SWA_GQA, vendored in
+    # `dspark_swa_flydsl`) instead of aiter unified_attention per block row.
+    # Needs ATOM_DSPARK_WINDOW_RING and gfx950. Off by default.
+    "ATOM_DSPARK_SWA_FLYDSL": lambda: _flag_env("ATOM_DSPARK_SWA_FLYDSL", "0"),
     # Kimi-K3 DSpark draft: its MLA layers' BF16 W_K absorb bmm of <= 64 rows per
     # head on gfx950 takes an explicit Triton tile instead of aiter's untuned
     # default. The target's layers keep aiter's. Same output. On by default; 0

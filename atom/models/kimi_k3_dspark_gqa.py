@@ -78,6 +78,7 @@ from atom.spec_decode.dspark_window_ring import (
     ring_block_slots,
     ring_window_avail,
 )
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -568,6 +569,10 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
                     f"head dim) {wanted} and window {ring.window}, but the draft "
                     f"built {built} and window {self.config.sliding_window}"
                 )
+        if ring is not None and envs.ATOM_DSPARK_SWA_FLYDSL:
+            read = self._build_flydsl_ring_read(atom_config, attn, ring)
+            if read is not None:
+                return read
         return DSparkGQAWindowBlockAttention(
             torch.get_default_device(),
             max_bs=int(atom_config.max_num_seqs),
@@ -583,6 +588,55 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
             kv_dtype=ring.kv_dtype if ring is not None else draft_kv_dtype(atom_config),
             softmax_scale=attn.head_dim**-0.5,
             window=int(self.config.sliding_window),
+        )
+
+    def _build_flydsl_ring_read(self, atom_config, attn, ring):
+        """The ring read on the FlyDSL SWA GQA kernel (``ATOM_DSPARK_SWA_FLYDSL``),
+        or None, with the reason logged, where the kernel cannot serve it."""
+        from atom.model_ops.attentions.dspark_swa_flydsl import (
+            DSparkGQAWindowFlyDSLRingRead,
+            flydsl_swa_config_reason,
+        )
+
+        block_rows = int(atom_config.speculative_config.num_speculative_tokens)
+        window = int(self.config.sliding_window)
+        reason = flydsl_swa_config_reason(
+            num_heads=attn.num_heads,
+            num_kv_heads=attn.num_kv_heads,
+            head_size=attn.head_dim,
+            block_rows=block_rows,
+            window=window,
+            kv_dtype=ring.kv_dtype,
+            page_tokens=ring.page_tokens,
+        )
+        if reason is not None:
+            logger.warning(
+                "ATOM_DSPARK_SWA_FLYDSL: the FlyDSL SWA GQA kernel cannot read "
+                "this draft (%s); using aiter unified_attention",
+                reason,
+            )
+            return None
+        logger.info(
+            "DSpark window ring read: FlyDSL SWA GQA kernel (window %d, %d block "
+            "rows, %d/%d heads, %s ring, bf16 q)",
+            window,
+            block_rows,
+            attn.num_heads,
+            attn.num_kv_heads,
+            ring.kv_dtype,
+        )
+        return DSparkGQAWindowFlyDSLRingRead(
+            torch.get_default_device(),
+            max_bs=int(atom_config.max_num_seqs),
+            num_heads=attn.num_heads,
+            num_kv_heads=attn.num_kv_heads,
+            block_rows=block_rows,
+            head_size=attn.head_dim,
+            page_tokens=ring.page_tokens,
+            ring_tokens=ring.ring_tokens,
+            kv_dtype=ring.kv_dtype,
+            softmax_scale=attn.head_dim**-0.5,
+            window=window,
         )
 
     def prepare_ring_block(
