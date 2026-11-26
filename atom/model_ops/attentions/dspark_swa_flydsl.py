@@ -202,6 +202,10 @@ def _swa_gqa_combine(
     t_lo = tl.maximum(p0 - (W - 1), 0) // 16
     t_hi = (seq_len - 1) // 16
     n_act = tl.maximum((t_hi - t_lo + TPC) // TPC, 0)
+    # A request with no keys (seq_len 0: a pad request) ran no split. Triton's
+    # integer division truncates toward zero, so (seq_len - 1) // 16 is 0, not
+    # -1, there: without this its rows would combine a stale split.
+    n_act = tl.where(seq_len > 0, n_act, 0)
 
     kvh = h // QG
     n = row * QG + (h - kvh * QG)

@@ -216,5 +216,6 @@ def test_graph_replay_reads_the_new_metadata():
         n = (reqs - 2) * T
         assert torch.equal(out[:n], eager[:n])
         assert torch.isfinite(out.float()).all()
+        assert not out[n:].any(), "pad requests' rows are zeros"
         ref = _reference(q[:n], kv[0], kv[1], slots[: reqs - 2], bp[: reqs - 2], avail, R, D**-0.5)
         assert (out[:n].float() - ref).norm() / ref.norm() < 1e-2
