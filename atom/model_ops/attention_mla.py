@@ -3705,17 +3705,15 @@ class MLAAttention(nn.Module):
                 )
             # A row owning no keys on this rank gets an empty work item (the
             # decode's DCP merge writes no placeholder key), and aiter's asm
-            # kernel ends a CU's work at its first empty item. The template
-            # gives a workgroup one item; past its rows the auto-split plan puts
-            # several on a CU, so aiter must move the empty ones last and give
-            # them no weight (aiter #7995; ROCm/ATOM#3388). Only then is the
-            # argument passed: up to the template's rows the call is unchanged.
+            # kernel ends a CU's work at its first empty item. Up to 256 rows
+            # the template gives a workgroup one item; past them both the
+            # auto-split plan and the wider template
+            # (ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU) put several on a CU, so
+            # aiter must move the empty ones last and give them no weight
+            # (aiter #7995; ROCm/ATOM#3388). Only then is the argument passed:
+            # up to 256 rows the call is unchanged.
             decode_kwargs = {}
-            if (
-                decode_work_buffers is not None
-                and not whole_row_items
-                and B > _SPARSE_DCP_TEMPLATE_MAX_ROWS
-            ):
+            if decode_work_buffers is not None and B > _SPARSE_DCP_TEMPLATE_MAX_ROWS:
                 decode_kwargs["empty_work_items"] = True
             if head_groups > 1:
                 # Each row's heads as head_groups consecutive rows; o follows q.

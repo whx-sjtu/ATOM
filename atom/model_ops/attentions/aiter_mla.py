@@ -1268,8 +1268,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         return work_indptr[: groups + 1]
 
-    def _sparse_dcp_decode_plan(self, rows: int, heads: int, work_indptr):
-        """Describe a native template with one whole query row per workgroup."""
+    def _sparse_dcp_decode_plan(
+        self, rows: int, heads: int, work_indptr, rows_per_cu: int = 1
+    ):
+        """Describe a native template with one whole query row per workgroup,
+        or past 256 rows up to ``rows_per_cu`` whole rows a workgroup."""
         if not self.sparse_dcp_metadata_rebuild or self.block_size != 1:
             return None
         support = get_mla_decode_shape_support(
@@ -1285,8 +1288,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             return None
         # Empty first items can hide subsequent live work in an MLA workgroup.
         # Keep one item per group and retain the qualified 256-row boundary.
+        # Past 256 rows a workgroup holds several whole-row items; the decode
+        # then passes aiter's empty_work_items (MLAAttention._forward_decode).
         groups = get_mla_decode_fwd_max_splits(heads, 1, self.dtype_q, self.dtype_kv)
-        if not 0 < rows <= min(256, groups) or work_indptr.numel() < groups + 1:
+        fits = 0 < rows <= min(256, groups) or (
+            rows_per_cu > 1 and 256 < rows <= rows_per_cu * groups
+        )
+        if not fits or work_indptr.numel() < groups + 1:
             return None
         return (rows, heads, self.dtype_q, self.dtype_kv, 1)
 
@@ -1332,7 +1340,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                         rows * groups,
                     )
                 return (*plan[:4], groups)
-        return self._sparse_dcp_decode_plan(rows, heads, work_indptr)
+        return self._sparse_dcp_decode_plan(
+            rows, heads, work_indptr, envs.ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU
+        )
 
     def _set_mla_persistent_worker_buffers_sparse_mtp(
         self,

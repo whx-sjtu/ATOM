@@ -697,6 +697,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DMLA_MLA_NO_REDUCE": lambda: (
         os.getenv("ATOM_DMLA_MLA_NO_REDUCE", "1") == "1"
     ),
+    # Sparse DCP decode past 256 rows (K5 x 43-85 requests): plan whole rows,
+    # up to this many a workgroup, on the template instead of the auto-split
+    # replan every DSA layer makes. The template's rows also get aiter's
+    # empty_work_items (aiter #7995), as a workgroup holds several items. Up to
+    # 256 rows nothing changes. 1 (default) keeps the auto split past 256 rows.
+    "ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU": lambda: int(
+        os.getenv("ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU", "1")
+    ),
     # BF16 V up-projection (W_V absorb bmm) over at most 128 rows: a 32x64x128
     # tile instead of aiter's 128x128x32 fallback. K stays one slice walked in
     # order; outputs measured bit-identical. On by default; 0 keeps aiter's.

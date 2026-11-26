@@ -75,6 +75,7 @@ def runtime():
             ATOM_DMLA_MLA_NO_REDUCE=False,
             ATOM_DMLA_QTAIL_PLAN_PATCH=False,
             ATOM_MLA_SPARSE_MTP_PLAN_REUSE=False,
+            ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU=1,
         ),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
         "logger": logging.getLogger(__name__),
@@ -1132,3 +1133,84 @@ def test_k5_verify_past_the_template_asks_for_empty_work_items(
         assert "empty_work_items" not in seen[0]
     # The fallback's warning: on the auto-split plan only, never on the template.
     assert runtime["fallback_logs"] == ([(rows, False)] if asked else [])
+
+
+def _k5_step(runtime, requests, rows_per_cu, head_split):
+    """One K5 verify step of ``requests`` requests: the builder's plan, the
+    planner calls it made, and the decode's kernel keywords and logs."""
+    runtime["envs"].ATOM_DMLA_MLA_HEAD_SPLIT = head_split
+    runtime["envs"].ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU = rows_per_cu
+    runtime["calls"].clear()
+    runtime["fallback_logs"].clear()
+    runtime["reduce_skips"].clear()
+    rows = 6 * requests
+    _, md, layer = setup(runtime, rows, 6)
+    planned = [
+        (heads, kvptr.tolist(), dict(kw)) for heads, kvptr, kw, *_ in runtime["calls"]
+    ]
+    selection(md, rows, 1)
+    launch, seen = runtime["mla_decode_fwd"], []
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs)
+        return launch(*args, **kwargs)
+
+    runtime["mla_decode_fwd"] = recording
+    gen = torch.Generator().manual_seed(requests)
+    q = torch.randn(rows, 64, 8, generator=gen).bfloat16()
+    kv = torch.randn(97, 1, 8, generator=gen).bfloat16()
+    try:
+        out, lse = layer._forward_decode(q, kv, md, return_lse=True)
+    finally:
+        runtime["mla_decode_fwd"] = launch
+    return SimpleNamespace(
+        plan=md.sparse_mtp_dcp_decode_plan,
+        planned=planned,
+        kwargs=seen,
+        logs=list(runtime["fallback_logs"]),
+        reduce_skips=list(runtime["reduce_skips"]),
+        rebuilds=len(runtime["calls"]) - len(planned),
+        out=out,
+        lse=lse,
+    )
+
+
+@pytest.mark.parametrize("head_split", [False, True])
+@pytest.mark.parametrize("requests", [1, 7, 8, 42])
+def test_wider_template_leaves_steps_up_to_256_rows_as_they_were(
+    runtime, head_split, requests
+):
+    """ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU=2 at 6-252 rows: the same plan,
+    the same planner calls, the same kernel keywords and the same output."""
+    one = _k5_step(runtime, requests, 1, head_split)
+    two = _k5_step(runtime, requests, 2, head_split)
+    assert one.plan is not None and two.plan == one.plan
+    assert repr(two.planned) == repr(one.planned)
+    assert two.kwargs[0].keys() == one.kwargs[0].keys()
+    assert "empty_work_items" not in two.kwargs[0]
+    assert two.logs == one.logs == [] and two.reduce_skips == one.reduce_skips
+    assert torch.equal(two.out, one.out) and torch.equal(two.lse, one.lse)
+
+
+@pytest.mark.parametrize("requests", [43, 48, 85])
+def test_wider_template_takes_steps_past_256_rows(runtime, requests):
+    """With 2 whole rows a workgroup, 258-510 rows keep the template (no
+    per-layer replan, no fallback warning) and pass empty_work_items; 1 (the
+    default) leaves them to the auto split."""
+    rows = 6 * requests
+    one = _k5_step(runtime, requests, 1, True)
+    two = _k5_step(runtime, requests, 2, True)
+    assert one.plan is None and one.rebuilds == 1 and one.logs == [(rows, False)]
+    assert two.plan == (rows, 64, torch.bfloat16, torch.bfloat16, 1)
+    assert two.rebuilds == 0 and two.logs == []
+    # The template's unit placeholders and one split a row, as up to 256 rows.
+    _, kvptr, kw = two.planned[0]
+    assert kvptr == list(range(rows + 1)) and kw["max_split_per_batch"] == 1
+    assert one.kwargs[0]["empty_work_items"] is True
+    assert two.kwargs[0]["empty_work_items"] is True
+
+
+def test_wider_template_stops_at_its_rows_a_workgroup(runtime):
+    """Past rows_per_cu x workgroups (2 x 256) the step plans with the auto
+    split again."""
+    assert _k5_step(runtime, 86, 2, False).plan is None
