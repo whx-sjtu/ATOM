@@ -208,6 +208,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
         "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
     ),
+    # LMCache MP native-state saves for a request that finishes before its
+    # prompt-end checkpoint is READY (every max_tokens=1 warm-up request): keep
+    # its blocks until the filed checkpoint lands, then save it. Off by default.
+    "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
+    ),
     # How many requests from the head of `waiting` the retention covers.
     "ATOM_SCHED_RETAIN_WAITING_DEPTH": lambda: max(
         1, int(os.getenv("ATOM_SCHED_RETAIN_WAITING_DEPTH", "64"))

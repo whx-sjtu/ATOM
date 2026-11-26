@@ -1014,6 +1014,7 @@ class Scheduler:
         self._retain_waiting = envs.ATOM_SCHED_RETAIN_WAITING_PREFIX
         self._retain_depth = envs.ATOM_SCHED_RETAIN_WAITING_DEPTH
         self._retain_signature: tuple = ()
+        self._save_pending_ckpt = envs.ATOM_SCHED_SAVE_PENDING_CKPT
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
@@ -2313,6 +2314,11 @@ class Scheduler:
             self._record_prefill_supply()
         if self._retain_waiting:
             self._refresh_waiting_retention()
+        if self._save_pending_ckpt and self.deferred_free_blocks:
+            # A deferral waiting on a filed checkpoint has no completion report
+            # to wake it if the checkpoint is dropped instead: ask again.
+            for seq in list(self.deferred_free_blocks.values()):
+                self._maybe_release_deferred(seq)
         if self.kv_connector is not None and self.waiting:
             prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
             if prefetch is not None:
