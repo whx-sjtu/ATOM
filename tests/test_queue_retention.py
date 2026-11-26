@@ -376,3 +376,25 @@ class TestAnchorOnTierChunk:
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "0")
         off = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
         assert off.block_manager._anchor_chunk_tokens == 0
+
+
+def test_the_scheduler_reads_the_chunk_behind_the_offload_shell(monkeypatch):
+    """The LMCache offload shell reports the base's `chunk_size = 0`; the
+    11-26 C48 run had the switch on and no anchor floored because of it."""
+    import types
+
+    import atom.utils.forward_context as fc
+    from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
+
+    def Shell():  # the real shell, its implementation stubbed
+        shell = LMCacheOffloadConnectorScheduler.__new__(
+            LMCacheOffloadConnectorScheduler
+        )
+        shell._impl = types.SimpleNamespace(chunk_size=8)
+        return shell
+
+    assert Shell().chunk_size == 0
+    monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: Shell())
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    on = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
+    assert on.block_manager._anchor_chunk_tokens == 8

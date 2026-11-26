@@ -915,7 +915,14 @@ class Scheduler:
             and self.block_manager is not None
             and self._connector_flag("is_offload")
         ):
-            tier_chunk = int(getattr(self.kv_connector, "chunk_size", 0) or 0)
+            # The LMCache offload shell (`LMCacheOffloadConnectorScheduler`)
+            # inherits `chunk_size = 0` from the base and does not forward it;
+            # the tier's chunk lives on the implementation behind `_impl`.
+            tier_chunk = int(
+                getattr(self.kv_connector, "chunk_size", 0)
+                or getattr(getattr(self.kv_connector, "_impl", None), "chunk_size", 0)
+                or 0
+            )
             if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
                 logger.info(
                     "prompt-end checkpoints floored to the CPU tier's %d-token "
