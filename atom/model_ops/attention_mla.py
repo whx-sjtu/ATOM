@@ -325,6 +325,38 @@ triton_fused_qk_rope_cat_and_cache_mla = mark_trace(
 
 logger = logging.getLogger("atom")
 
+# Which sparse DCP decode fallbacks this process has logged (once a kind).
+_SPARSE_DCP_FALLBACK_LOGGED: set[str] = set()
+
+
+def _log_sparse_dcp_decode_fallback(rows: int, had_template: bool) -> None:
+    """Log, once a kind, a sparse DCP decode that plans with aiter's auto split
+    instead of reusing the one-row-a-workgroup template. A host log only (eager
+    steps and graph capture, not replays): it changes no call."""
+    if had_template:
+        kind, text = "unreusable_template", (
+            "sparse DCP decode: %d rows had a template it could not reuse; the "
+            "layer plans with aiter's auto split, which can put an empty work "
+            "item ahead of a live one on a CU, and passes no empty_work_items "
+            "(it does only past %d rows)."
+        )
+    elif rows > _SPARSE_DCP_TEMPLATE_MAX_ROWS:
+        kind, text = "past_template", (
+            "sparse DCP decode: %d rows, past the template's %d; the layer plans "
+            "with aiter's auto split and passes empty_work_items."
+        )
+    else:
+        kind, text = "no_template", (
+            "sparse DCP decode: %d rows got no template; the layer plans with "
+            "aiter's auto split, which can put an empty work item ahead of a "
+            "live one on a CU, and passes no empty_work_items (it does only "
+            "past %d rows)."
+        )
+    if kind not in _SPARSE_DCP_FALLBACK_LOGGED:
+        _SPARSE_DCP_FALLBACK_LOGGED.add(kind)
+        logger.warning(text, rows, _SPARSE_DCP_TEMPLATE_MAX_ROWS)
+
+
 _MLA_MIN_HEADS = 16  # AITER MLA kernels require at least 16 attention heads
 
 
@@ -3478,6 +3510,8 @@ class MLAAttention(nn.Module):
                     torch.empty(shape, dtype=dtype, device=q.device)
                     for shape, dtype in sizes
                 )
+        if not reuse:
+            _log_sparse_dcp_decode_fallback(q.shape[0], plan is not None)
         if not reuse and (self.owns_sparse_indexer or plan is not None):
             self._rebuild_sparse_dcp_persistent_metadata(
                 attn_metadata,

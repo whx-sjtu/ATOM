@@ -184,3 +184,20 @@ def test_dcp_decode_past_the_template_asks_for_empty_work_items(
         assert calls[0]["empty_work_items"] is True
     else:
         assert "empty_work_items" not in calls[0]
+
+
+def test_the_auto_split_fallback_is_logged_once_a_kind(monkeypatch, caplog):
+    """A host warning only: once per kind (past the template, a template it
+    could not reuse, no template within the template's rows)."""
+    monkeypatch.setattr(attention_mla, "_SPARSE_DCP_FALLBACK_LOGGED", set())
+    with caplog.at_level("WARNING", logger="atom"):
+        for rows, had in [(288, False), (258, False), (252, True), (6, True)]:
+            attention_mla._log_sparse_dcp_decode_fallback(rows, had)
+        attention_mla._log_sparse_dcp_decode_fallback(100, False)
+        attention_mla._log_sparse_dcp_decode_fallback(90, False)
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 3
+    assert "288 rows, past the template's 256" in messages[0]
+    assert "passes empty_work_items" in messages[0]
+    assert "252 rows had a template it could not reuse" in messages[1]
+    assert "100 rows got no template" in messages[2]

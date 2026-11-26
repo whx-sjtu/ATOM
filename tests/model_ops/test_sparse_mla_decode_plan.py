@@ -67,6 +67,7 @@ def runtime():
         "PERSISTENT_WORK_BUFFERS": WORK,
         "_MLA_SPLIT_BUDGET_AUTO": -1,
         "_SPARSE_DCP_TEMPLATE_MAX_ROWS": 256,
+        "fallback_logs": [],
         "_mla_seg_meta_kwargs": dict,
         "envs": SimpleNamespace(
             ATOM_MLA_PAGE_SIZE=1,
@@ -82,6 +83,9 @@ def runtime():
         native=True, supported=True
     )
     ns["get_mla_decode_fwd_max_splits"] = lambda *a: 256
+    ns["_log_sparse_dcp_decode_fallback"] = lambda rows, had: ns[
+        "fallback_logs"
+    ].append((rows, had))
     ns["Builder"] = type(
         "Builder", (), methods("atom/model_ops/attentions/aiter_mla.py", BUILD, ns)
     )
@@ -1126,3 +1130,5 @@ def test_k5_verify_past_the_template_asks_for_empty_work_items(
         assert seen[0]["empty_work_items"] is True
     else:
         assert "empty_work_items" not in seen[0]
+    # The fallback's warning: on the auto-split plan only, never on the template.
+    assert runtime["fallback_logs"] == ([(rows, False)] if asked else [])
