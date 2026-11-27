@@ -75,6 +75,7 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.moe_route_sort import register_for, route_and_sort
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -2192,6 +2193,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The base routing over the layer's logical experts, its prefilled
         shared column widened in where the legacy layout fuses one."""
+        # Reset every pass, so a route+sort launch's sort (set below) never
+        # outlives the routes it was made for.
+        layer._route_sort_presort = None
         if self._flydsl_herd_step(layer, router_logits):
             # Raw Top-(K+1) scores; fused_moe(herd_topk=K) drops and scales.
             # Pad rows route to -1, and the drop keeps them out of its
@@ -2208,6 +2212,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 e_score_correction_bias=layer.e_score_correction_bias,
             )
         layout = layer.expert_layout
+        # ATOM_MOE_ROUTE_SORT_MIN_TOKENS: the same routes from one launch that
+        # also sorts them; apply() hands the sort to fused_moe.
+        if not layout.uses_all2all_fusion and not layout.shared_is_routed:
+            routed = route_and_sort(
+                layer, x, router_logits, pass_scheduled_tokens_gpu(x.shape[0])
+            )
+            if routed is not None:
+                topk_weights, topk_ids, layer._route_sort_presort = routed
+                return topk_weights, topk_ids
         return _select_logical(
             layer,
             x,
@@ -2588,6 +2601,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # writes the output in the model dtype, not x's.
                 a1_scale = x_scale
                 moe_extra_args["dtype"] = self.moe.in_dtype
+            # The sort select_experts' route+sort launch wrote for these ids
+            # (ATOM_MOE_ROUTE_SORT_MIN_TOKENS), taken once.
+            register_for(getattr(layer, "_route_sort_presort", None), topk_ids)
+            layer._route_sort_presort = None
             return fused_moe(
                 x,
                 layer.w13_weight,

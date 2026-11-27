@@ -805,6 +805,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode widths. "atom:<threads>:<radix bits>" (e.g. "atom:1024:11,11,10")
     # picks its block size and radix passes.
     "ATOM_DCP_TOPK_MERGE": lambda: os.getenv("ATOM_DCP_TOPK_MERGE", "atom"),
+    # MoE routing and its sort in one launch on passes of at least this many
+    # rows (atom/model_ops/moe_route_sort.py): aiter's kimik3_route_sort, where
+    # it computes the layer's routing (sigmoid + bias, one group, top-16 of 896)
+    # and biased_grouped_topk would give its exact top-k (not HERD's routes);
+    # fused_moe then takes the launch's sort instead of running moe_sorting.
+    # Same routes and sort bit for bit. 0 (default) is off.
+    "ATOM_MOE_ROUTE_SORT_MIN_TOKENS": lambda: int(
+        os.getenv("ATOM_MOE_ROUTE_SORT_MIN_TOKENS", "0")
+    ),
     # DCP sparse decode local top-k (stable, k = index_topk over the rank's
     # logits): "auto" is aiter's width/rows dispatch; "split" and "oneblock"
     # force its FlyDSL multi-CTA or one-block kernel.
