@@ -514,3 +514,11 @@ def test_dmla_gate_in_merge_default_on(monkeypatch):
     assert _get_envs().ATOM_DMLA_GATE_IN_MERGE is True
     monkeypatch.setenv("ATOM_DMLA_GATE_IN_MERGE", "0")
     assert _get_envs().ATOM_DMLA_GATE_IN_MERGE is False
+
+
+def test_dcp_topk_merge_default_atom(monkeypatch):
+    """The DCP decode top-k merge is ATOM's kernel unless set to aiter."""
+    monkeypatch.delenv("ATOM_DCP_TOPK_MERGE", raising=False)
+    assert _get_envs().ATOM_DCP_TOPK_MERGE == "atom"
+    monkeypatch.setenv("ATOM_DCP_TOPK_MERGE", "aiter")
+    assert _get_envs().ATOM_DCP_TOPK_MERGE == "aiter"
