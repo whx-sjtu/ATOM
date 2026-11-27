@@ -215,6 +215,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
     # How many requests from the head of `waiting` the retention covers.
+    # Release a PAGE state checkpoint once a deeper one on the same prompt
+    # chain is READY (the stale prompt-end anchors of earlier turns), instead of
+    # keeping it until its boundary block is evicted. Off by default.
+    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+    ),
     "ATOM_SCHED_RETAIN_WAITING_DEPTH": lambda: max(
         1, int(os.getenv("ATOM_SCHED_RETAIN_WAITING_DEPTH", "64"))
     ),
