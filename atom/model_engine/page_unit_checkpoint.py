@@ -309,6 +309,11 @@ class PageUnitCheckpointStore:
         # Landings that superseded anything at all, for diagnosing a run where
         # `superseded` stays 0 (no interior hash ever matched an image).
         self.supersede_landings = 0
+        # Superseded while an offload store of it was dispatched: left fully
+        # alone (READY, indexed) until that store settles, then superseded
+        # (`_retry_superseded`). The store path is never raced.
+        self._supersede_after_offload: set[int] = set()
+        self.superseded_after_offload = 0
         # StateStoreOperationId -> _OffloadPin (checkpoint, when pinned, whether
         # the source units are already back).
         # A store's report carries no request -- by the time one lands its owner
@@ -828,6 +833,7 @@ class PageUnitCheckpointStore:
             return
         if not pin.source_released:
             self._release_offload_pin(pin.checkpoint_id)
+        self._retry_superseded(pin.checkpoint_id)
 
     def has_offload_pins(self) -> bool:
         """Whether any dispatched store is still awaiting its index report.
@@ -890,6 +896,7 @@ class PageUnitCheckpointStore:
         for op in stale:
             pin = self._offload_pins.pop(op)
             self.offload_pins_reclaimed += 1
+            self._supersede_after_offload.discard(pin.checkpoint_id)
             if pin.source_released:
                 # The gather already drained and the units are back; only the
                 # index report was lost. Nothing to release again -- doing so
@@ -1008,10 +1015,16 @@ class PageUnitCheckpointStore:
         serves a request that diverges exactly there. Meanwhile it holds a whole
         image of units, and the pool spends cached KV before any checkpoint
         (`ensure_free_units` runs only once the free list is empty), so stale
-        images crowd out the prefixes the next turns need. A pinned one (being
-        restored or offloaded) is left alone.
+        images crowd out the prefixes the next turns need.
+
+        One with an offload store dispatched (`_offload_pins`) is not touched at
+        all: it stays READY and indexed until that store settles, and only then
+        is it superseded (`_retry_superseded`), so no store ever runs against a
+        record this changed. One pinned only by a restore is unindexed now and
+        its units come back when the restore pin drops (as `unindex` does).
         """
         hit = False
+        offloading = {pin.checkpoint_id for pin in self._offload_pins.values()}
         for prefix_hash, checkpoint_id in list(self.hash_to_checkpoint.items()):
             if checkpoint_id == keep or prefix_hash not in hashes:
                 continue
@@ -1019,22 +1032,45 @@ class PageUnitCheckpointStore:
             if record.state != READY:
                 continue
             hit = True
-            self._note_change(prefix_hash)
-            del self.hash_to_checkpoint[prefix_hash]
-            record.state = EVICTING
-            self._lru.pop(checkpoint_id, None)
-            self.superseded += 1
-            if record.pin_count == 0:
-                self._release_record(checkpoint_id)
-            else:
-                # A restore or an offload store is reading it: no new resume
-                # may find it, and its units come back when that pin drops
-                # (`_release_restore_pin` / `_release_offload_pin`).
-                self.superseded_deferred += 1
+            if checkpoint_id in offloading:
+                self._supersede_after_offload.add(checkpoint_id)
+                continue
+            self._supersede_one(prefix_hash, checkpoint_id)
         self.supersede_landings += hit
+
+    def _supersede_one(self, prefix_hash: int, checkpoint_id: int) -> None:
+        record = self.records[checkpoint_id]
+        self._note_change(prefix_hash)
+        del self.hash_to_checkpoint[prefix_hash]
+        record.state = EVICTING
+        self._lru.pop(checkpoint_id, None)
+        self.superseded += 1
+        if record.pin_count == 0:
+            self._release_record(checkpoint_id)
+        else:
+            # A restore is reading it: no new resume may find it, and its units
+            # come back when the restore pin drops (`_release_restore_pin`).
+            self.superseded_deferred += 1
+
+    def _retry_superseded(self, checkpoint_id: int) -> None:
+        """Supersede a checkpoint held back for its offload store, once no store
+        of it is dispatched any more."""
+        if checkpoint_id not in self._supersede_after_offload:
+            return
+        if any(p.checkpoint_id == checkpoint_id for p in self._offload_pins.values()):
+            return
+        self._supersede_after_offload.discard(checkpoint_id)
+        record = self.records.get(checkpoint_id)
+        if record is None or record.state != READY:
+            return
+        if self.hash_to_checkpoint.get(record.prefix_hash) != checkpoint_id:
+            return
+        self.superseded_after_offload += 1
+        self._supersede_one(record.prefix_hash, checkpoint_id)
 
     def _release_record(self, checkpoint_id: int) -> None:
         self._supersedes.pop(checkpoint_id, None)
+        self._supersede_after_offload.discard(checkpoint_id)
         record = self.records.pop(checkpoint_id)
         self._note_change(record.prefix_hash)
         self._lru.pop(checkpoint_id, None)
@@ -1609,6 +1645,7 @@ class PagedStateCheckpointCoordinator:
             "checkpoints_orphaned": self.checkpoints_orphaned,
             "checkpoints_superseded": self.store.superseded,
             "checkpoints_superseded_deferred": self.store.superseded_deferred,
+            "checkpoints_superseded_after_offload": self.store.superseded_after_offload,
             "supersede_landings": self.store.supersede_landings,
         }
         # `getattr`, not a direct call: `attach_offload` accepts anything that

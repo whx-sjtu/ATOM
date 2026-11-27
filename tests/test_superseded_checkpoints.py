@@ -128,3 +128,48 @@ def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
     monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0")
     off = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
     assert off.paged_state_checkpoints.chain_of is None
+
+
+def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles():
+    """v3 (11-27, after the AFF6 daily's stuck save): a store dispatched against
+    an image must see that image READY, indexed and holding its units until the
+    store's report; only then is it superseded."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    op, units = c.store.acquire_checkpoint_source(11)  # a native save leases it
+    land(c, seq(), 13)
+    rec = next(r for r in c.store.records.values() if r.prefix_hash == 11)
+    assert c.store.contains(11) and rec.unit_ids == units  # untouched
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+    c.store.release_offload_store_source(op)  # the gather drained
+    assert c.store.contains(11)  # still: the report has not landed
+    c.store.settle_offload_store(op)  # the report
+    assert not c.store.contains(11) and c.store.contains(13)
+    fates = c.checkpoint_fates()
+    assert fates["checkpoints_superseded"] == 1
+    assert fates["checkpoints_superseded_after_offload"] == 1
+    assert all(r.prefix_hash != 11 for r in c.store.records.values())
+
+
+def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    c.store._offload_sink = True
+    c.store._offload_ready.clear()
+    cid = c.store.lookup(11)
+    c.store._offload_ready.append(cid)
+    ((op, _units),) = c.store.take_offload_stores(4)
+    land(c, seq(), 13)
+    assert c.store.contains(11)
+    c.store._offload_pins[op].pinned_at -= 10_000
+    c.store.reclaim_stale_offload_pins(1.0)
+    assert cid not in c.store._supersede_after_offload
+    # the next landing on the chain supersedes it normally
+    c.checkpoint(seq(), 0, 12)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert not c.store.contains(11)
