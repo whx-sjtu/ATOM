@@ -1022,6 +1022,9 @@ class Scheduler:
         self._retain_depth = envs.ATOM_SCHED_RETAIN_WAITING_DEPTH
         self._retain_signature: tuple = ()
         self._save_pending_ckpt = envs.ATOM_SCHED_SAVE_PENDING_CKPT
+        # Budget a running chunked prefill leaves to waiting requests
+        # (`_partial_reserve_tokens`); 0 = off.
+        self._partial_reserve = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
@@ -1446,6 +1449,39 @@ class Scheduler:
                 cost += self._chunk_cost(start, k)
                 tokens += k
         return cost
+
+    def _partial_reserve_tokens(self) -> int:
+        """Tokens of this step's budget running chunked prefills leave to the
+        waiting requests (ATOM_SCHED_PARTIAL_RESERVE_TOKENS): what the head of
+        `waiting` would compute, capped at the reserve, so a long prefill does
+        not hold every request behind it until its last chunk. 0 when off, when
+        no slot is free, or when the head cannot be allocated (Phase 2 would
+        stop at it). Probes without recording, as the chunk-cost estimate."""
+        cap = self._partial_reserve
+        if cap <= 0 or not self.waiting or len(self.running) >= self.max_num_seqs:
+            return 0
+        need = 0
+        slots = self.max_num_seqs - len(self.running)
+        for seq in self._waiting_prefills():
+            if need >= cap or slots <= 0:
+                break
+            tier_waiter = self._tier_waiter_resume(seq)
+            if tier_waiter is not None:
+                resume, start = tier_waiter
+            else:
+                cached_blocks = self.block_manager.can_allocate_memoized(seq)
+                if cached_blocks < 0:
+                    break
+                resume = cached_blocks * self.block_manager.hash_block_size
+                start = self.block_manager.replay_start(seq, resume, hit=True)
+            need += max(0, self._new_prefill_tokens(seq, start, resume))
+            slots -= 1
+        reserve = min(cap, need)
+        # The partials keep at least one aligned unit: a chunk is floored onto
+        # the grid, so a smaller room would starve them.
+        if self.max_num_batched_tokens - reserve < self._chunk_alignment():
+            return 0
+        return reserve
 
     def _balance_prefill_step(self, own: float) -> None:
         """Set this prefill step's cost target from every DP rank's chunk cost.
@@ -2438,6 +2474,9 @@ class Scheduler:
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
         if delayer_allows and self._partial_prefill_count > 0:
+            # Partials size their chunks as if `reserve` tokens were already
+            # batched; Phase 2 below spends them on waiting requests.
+            reserve = self._partial_reserve_tokens()
             for seq in self.running:
                 if num_seqs_prefill >= self.max_num_seqs:
                     break
@@ -2451,7 +2490,7 @@ class Scheduler:
                     seq,
                     start,
                     resume,
-                    num_batched_tokens,
+                    num_batched_tokens + reserve,
                     cap_from=max(resume, seq.replay_until),
                 )
                 if chunk:

@@ -1904,6 +1904,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # The interval to protect instead when a chunked prefill is still in
+    # progress after the forward (its next chunk is ready): a backlog drains in
+    # fewer decode passes. Unset or empty keeps ATOM_PREFILL_DECODE_INTERVAL for
+    # every prefill. Off by default.
+    "ATOM_PREFILL_DECODE_INTERVAL_PARTIAL": lambda: (
+        None
+        if os.getenv("ATOM_PREFILL_DECODE_INTERVAL_PARTIAL", "").strip() == ""
+        else int(os.getenv("ATOM_PREFILL_DECODE_INTERVAL_PARTIAL"))
+    ),
+    # While a chunked prefill is in progress, leave up to this many tokens of
+    # the step budget to waiting requests (as many as the head of `waiting`
+    # would compute), so they are admitted beside the long prefill instead of
+    # queueing until it ends. 0 disables. Off by default.
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
+        0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
+    ),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.

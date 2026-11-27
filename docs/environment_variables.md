@@ -111,6 +111,8 @@ make duplicate prefill useful. Pure-attention models do not use checkpoint waits
 | **ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK** | float\|"" | "" (None) | If set, a prefillable rank below this KV usage force-releases (GPU starving). |
 | **ATOM_PREFILL_DELAYER_MAX_QUEUE_MS** | float\|"" | "" (None) | After decode protection, release coalescing when the oldest schedulable waiting prefill reaches this age since arrival. Empty disables the age guard. Checkpoint dependency waits use `TTFT_MAX_TICKS`. This is not a hard TTFT limit. |
 | **ATOM_PREFILL_DECODE_INTERVAL** | int | 0 | Protect this many scheduler passes after an executed prefill. Ignored with `--prefill-admit-policy adaptive`. On DP=1, PP=1, a positive value also enables local coalescing when the master switch is on; `0` leaves TP scheduling unchanged. On DP>1, `0` disables only the interval. |
+| **ATOM_PREFILL_DECODE_INTERVAL_PARTIAL** | int | unset | With an interval set: the interval armed instead after a prefill that leaves a chunked prefill in progress (clamped to 1..interval), so a backlog drains in fewer decode passes. Unset keeps one interval. |
+| **ATOM_SCHED_PARTIAL_RESERVE_TOKENS** | int | 0 | While a chunked prefill is in progress, leave up to this many tokens of the step budget to waiting requests (as many as the head of `waiting` would compute), so they are admitted beside the long prefill. `0` disables. |
 | **ATOM_PREFILL_DELAYER_DEBUG** | bool | false | Per-tick FIRE/HOLD debug logging. |
 | **ATOM_PREFILL_DELAYER_LOG_EVERY** | int | 1000 | Emit aggregate stats (per-exit fire counts + hold rate) every N decisions (0 disables). |
 

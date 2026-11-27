@@ -306,6 +306,7 @@ class PrefillDelayer:
         "max_queue_ms",
         "partial_max_ticks",
         "prefill_decode_interval",
+        "prefill_decode_interval_partial",
         "rank_prefill_costs",
         "stall_ticks",
         "target_fill",
@@ -326,6 +327,7 @@ class PrefillDelayer:
         token_usage_low_watermark: float | None = None,
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
+        prefill_decode_interval_partial: int | None = None,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
         clock=time.perf_counter,
@@ -388,6 +390,16 @@ class PrefillDelayer:
             )
             prefill_decode_interval = 0
         self.prefill_decode_interval = prefill_decode_interval
+        # The interval armed instead while a chunked prefill is in progress
+        # (`has_partial` on the arming tick); None keeps the one interval. Only
+        # meaningful with an interval: at least 1 pass, at most the interval.
+        if prefill_decode_interval_partial is not None and prefill_decode_interval:
+            prefill_decode_interval_partial = min(
+                prefill_decode_interval, max(1, prefill_decode_interval_partial)
+            )
+        else:
+            prefill_decode_interval_partial = None
+        self.prefill_decode_interval_partial = prefill_decode_interval_partial
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:
         #   slot 0 = prefillable        (SUM → n_prefillable)
@@ -503,6 +515,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
+            f"prefill_decode_interval_partial={self.prefill_decode_interval_partial} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -740,7 +753,11 @@ class PrefillDelayer:
         # allocation, remote-KV handling, or queue changes may still produce a
         # decode/empty batch, which must not start a decode-protection window.
         if prefill_ran_n > 0:
-            self._decode_interval_remaining = self.prefill_decode_interval
+            self._decode_interval_remaining = (
+                self.prefill_decode_interval_partial
+                if self.prefill_decode_interval_partial is not None and any_partial
+                else self.prefill_decode_interval
+            )
 
         # First call fires unconditionally (one-time warmup seed).
         if self._first:
