@@ -692,7 +692,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL_MIN_TOKENS", "4096")
     ),
     "ATOM_DSA_ROW_PARALLEL_PREFILL_MAX_KV_ROWS": lambda: int(
-        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL_MAX_KV_ROWS", str(1 << 18))
+        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL_MAX_KV_ROWS", str(1 << 20))
     ),
     # A row-parallel step's front (fused_qkv_a, q/kv norms, the indexer's
     # wq_b) on the rank's rows only; 0 runs it on every row.

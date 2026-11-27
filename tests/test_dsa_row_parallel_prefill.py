@@ -246,7 +246,7 @@ def test_the_switch_is_on_by_default(monkeypatch):
     assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL is True
     assert rp.requested() is False
     assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL_MIN_TOKENS == 4096
-    assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL_MAX_KV_ROWS == 1 << 18
+    assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL_MAX_KV_ROWS == 1 << 20
     assert AttentionMetaData().dsa_row_parallel is None
     assert aiter_mla.AiterMLAMetadataBuilder._dsa_row_parallel is False
 
@@ -571,7 +571,7 @@ def test_the_switch_on_warms_the_index_kernel(monkeypatch, front):
     assert warmed == [((8, 1, TOPK, "cpu"), {"new_rows": front == "1"})]
     assert warned == [] and b._dsa_row_parallel_front is (front == "1")
     assert b._dsa_row_parallel_min_tokens == 6144
-    assert b._dsa_row_parallel_max_kv_rows == 1 << 18
+    assert b._dsa_row_parallel_max_kv_rows == 1 << 20
 
 
 def test_the_switch_on_where_it_cannot_run_warns(monkeypatch):
