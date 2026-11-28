@@ -315,6 +315,58 @@ def test_wave_fallback_logs_geometry_once(modules, monkeypatch, caplog, rank, en
         report.cache_clear()
 
 
+@pytest.mark.parametrize(
+    "waves,cus,fused",
+    [
+        (None, 5, False),  # default: one wave, 6 programs > 5 CUs
+        ("1", 6, True),  # exactly one wave
+        ("2", 5, True),  # 6 programs <= 2 x 5
+        ("2", 3, True),  # 6 programs == 2 x 3
+        ("2", 2, False),  # 6 programs > 2 x 2
+        ("0", 5, False),  # below 1 counts as 1
+    ],
+)
+def test_max_waves_bounds_the_fused_path(modules, monkeypatch, waves, cus, fused):
+    c = layer_case(modules, monkeypatch, verify=True)
+    monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_DECODE", "1")
+    if waves is None:
+        monkeypatch.delenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", waves)
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
+    out = c.attn._forward_impl(c.hidden)
+    if fused:
+        assert len(c.calls.fused) == 1 and not c.calls.conv and not c.calls.split
+        torch.testing.assert_close(out, torch.full_like(out, 2))
+    else:
+        assert not c.calls.fused and len(c.calls.conv) == len(c.calls.split) == 1
+        torch.testing.assert_close(out, torch.full_like(out, 3))
+
+
+def test_multi_wave_fallback_names_its_bound(modules, monkeypatch, caplog):
+    c = layer_case(modules, monkeypatch, verify=True)
+    c.attn.tp_size, c.attn.tp_rank = 2, 0
+    monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_DECODE", "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", "2")
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
+    report = modules.kimi._log_kda_wave_fallback
+    report.cache_clear()
+    try:
+        with caplog.at_level("INFO", logger="atom"):
+            c.attn._forward_impl(c.hidden)
+        messages = [
+            r.getMessage() for r in caplog.records if "wave guard" in r.getMessage()
+        ]
+        assert messages == [
+            (
+                "Fused KDA uses split fallback: 2-wave guard "
+                "(tp=2, padded_requests=3, local_heads=2, programs=6, CUs=2)."
+            )
+        ]
+    finally:
+        report.cache_clear()
+
+
 @pytest.mark.parametrize("paged", ["0", "1"])
 @pytest.mark.parametrize("prefill", [False, True])
 def test_prefill_and_empty_steps_keep_existing_behavior(

@@ -108,11 +108,12 @@ from atom.utils.region_graph import (
 
 
 @lru_cache(maxsize=32)
-def _log_kda_wave_fallback(tp_size, num_seqs, num_heads, num_cus):
+def _log_kda_wave_fallback(tp_size, num_seqs, num_heads, num_cus, max_waves=1):
     # Deduplicate the same geometry across layers and repeated steps.
     logging.getLogger("atom").info(
-        "Fused KDA uses split fallback: one-wave guard "
+        "Fused KDA uses split fallback: %s guard "
         "(tp=%d, padded_requests=%d, local_heads=%d, programs=%d, CUs=%d).",
+        "one-wave" if max_waves == 1 else f"{max_waves}-wave",
         tp_size,
         num_seqs,
         num_heads,
@@ -2785,9 +2786,12 @@ class KimiKDAAttention(nn.Module):
         )
         if fused:
             num_cus = get_cu_num()
-            if num_seqs * nlh > num_cus:
+            max_waves = envs.ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES
+            if num_seqs * nlh > num_cus * max_waves:
                 if self.tp_rank == 0:
-                    _log_kda_wave_fallback(self.tp_size, num_seqs, nlh, num_cus)
+                    _log_kda_wave_fallback(
+                        self.tp_size, num_seqs, nlh, num_cus, max_waves
+                    )
                 fused = False
         if fused:
             gate = None

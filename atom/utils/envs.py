@@ -1201,6 +1201,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_KDA_FUSED_DECODE": lambda: (
         os.getenv("ATOM_KIMI_K3_KDA_FUSED_DECODE", "1").lower() == "1"
     ),
+    # How many waves of CUs (one program per padded request x local head)
+    # that fused KDA decode/verify may take before it falls back to the split
+    # f_a copy + f_b_proj GEMM + conv + recurrence. 1 (default) keeps the
+    # one-wave guard; a wave is a policy bound, not a kernel limit. Values
+    # below 1 count as 1.
+    "ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES": lambda: max(
+        1, int(os.getenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", "1"))
+    ),
     # Prefill causal conv1d (channel-last, no prefix caching) with a
     # [tokens x channels] tile per program instead of the 8-token row kernel.
     # Bit-identical output at Kimi-K3's shape (width 4, no bias). On by
