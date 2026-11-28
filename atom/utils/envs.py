@@ -1203,11 +1203,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many waves of CUs (one program per padded request x local head)
     # that fused KDA decode/verify may take before it falls back to the split
-    # f_a copy + f_b_proj GEMM + conv + recurrence. 1 (default) keeps the
-    # one-wave guard; a wave is a policy bound, not a kernel limit. Values
-    # below 1 count as 1.
+    # f_a copy + f_b_proj GEMM + conv + recurrence. A wave is a policy bound,
+    # not a kernel limit. Default 2: on MI355X at TP8 the fused kernel's second
+    # wave (22-42 requests) beats the split path at 6 and 8 rows a request
+    # (0.86-0.95 at 6 rows), ties at 22-24 and wins at 32-42 at 4-5 rows; from
+    # the third wave on it loses at 4-6 rows. 1 restores the one-wave guard;
+    # values below 1 count as 1.
     "ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES": lambda: max(
-        1, int(os.getenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", "1"))
+        1, int(os.getenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", "2"))
     ),
     # Prefill causal conv1d (channel-last, no prefix caching) with a
     # [tokens x channels] tile per program instead of the 8-token row kernel.

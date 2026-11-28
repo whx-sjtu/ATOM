@@ -242,7 +242,7 @@ def test_unsupported_steps_execute_existing_path(modules, monkeypatch, reason):
     if reason == "off":
         monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_DECODE", "0")
     elif reason == "wave":
-        monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
+        monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 2)
     elif reason == "arch":
         monkeypatch.setattr(modules.kimi, "get_gfx_runtime", lambda: "gfx1250")
     elif reason in ("classic", "plugin"):
@@ -290,6 +290,7 @@ def test_wave_fallback_logs_geometry_once(modules, monkeypatch, caplog, rank, en
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.tp_size, c.attn.tp_rank = 2, rank
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
+    monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", "1")
     monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_DECODE", "1" if enabled else "0")
     report = modules.kimi._log_kda_wave_fallback
     report.cache_clear()
@@ -318,7 +319,9 @@ def test_wave_fallback_logs_geometry_once(modules, monkeypatch, caplog, rank, en
 @pytest.mark.parametrize(
     "waves,cus,fused",
     [
-        (None, 5, False),  # default: one wave, 6 programs > 5 CUs
+        (None, 5, True),  # default: two waves, 6 programs <= 2 x 5
+        (None, 2, False),  # default: 6 programs > 2 x 2
+        ("1", 5, False),  # one wave: 6 programs > 5 CUs
         ("1", 6, True),  # exactly one wave
         ("2", 5, True),  # 6 programs <= 2 x 5
         ("2", 3, True),  # 6 programs == 2 x 3
