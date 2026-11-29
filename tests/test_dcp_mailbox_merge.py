@@ -46,6 +46,7 @@ def a2a_calls(monkeypatch):
         owned_counts=None,
         quant_dtype=None,
         head_major=False,
+        gate=None,
     ):
         assert not head_major
         calls.append(quant_dtype)
@@ -179,9 +180,14 @@ def test_an_aiter_combine_without_a_gate_leaves_it_to_the_caller(
 
 @needs_dcp_ops
 @pytest.mark.parametrize("case", ["eager", "too wide", "fp32", "fused quant"])
+@pytest.mark.parametrize("a2a_gate", ["1", "0"])
 def test_a_merge_the_mailbox_combine_does_not_gate_leaves_the_gate(
-    monkeypatch, a2a_calls, case
+    monkeypatch, a2a_calls, case, a2a_gate
 ):
+    """The mailbox combine does not take the gate here. A bf16 merge that falls
+    back to all-to-all hands it to the all-to-all's combine instead
+    (ATOM_FUSB_A2A_GATE, on by default); otherwise the caller keeps it."""
+    monkeypatch.setenv("ATOM_FUSB_A2A_GATE", a2a_gate)
     capturing = case != "eager"
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     group, handed = _gated_combine(monkeypatch)
@@ -192,7 +198,8 @@ def test_a_merge_the_mailbox_combine_does_not_gate_leaves_the_gate(
     lse = torch.zeros(tokens, 16)
     quant = torch.float8_e4m3fn if case == "fused quant" else None
     dcp_ops.dcp_lse_merge(out, lse, group, "mailbox", quant_dtype=quant, gate=gate)
-    assert gate.calls == 0
+    to_a2a = a2a_gate == "1" and case in ("eager", "too wide")
+    assert gate.calls == (1 if to_a2a else 0)
     assert handed == ([None] if case == "fused quant" else [])
 
 

@@ -798,6 +798,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # this, such a step skips the GEMM. Bit-exact. On by default; 0 projects
     # it on every step.
     "ATOM_FUSB_SKIP_WQB": lambda: os.getenv("ATOM_FUSB_SKIP_WQB", "1") == "1",
+    # DCP decode whose mailbox merge declines the step (more rows than its
+    # workspace, C48's wide steps) and falls back to all-to-all: with this, the
+    # all-to-all's unpack-combine kernel also applies the layer's output gate,
+    # sigmoid(gate) * merge, where the separate BF16 gate kernel ran after it.
+    # Bit-exact (the merge is rounded to bf16 first, as the two kernels did).
+    # On by default (C48 in-graph: -4.3 / -4.5 us a DSA layer at 180 / 252
+    # rows); 0 keeps the gate kernel.
+    "ATOM_FUSB_A2A_GATE": lambda: os.getenv("ATOM_FUSB_A2A_GATE", "1") == "1",
     # DCP sparse decode: kernel that merges the exchanged top-k candidates into
     # this rank's owned KV slots. "atom" (default) is
     # atom/model_ops/dcp_topk_merge.py; "aiter" is flydsl_dcp_topk_merge. Same

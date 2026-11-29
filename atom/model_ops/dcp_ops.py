@@ -646,6 +646,76 @@ def _dcp_a2a_unpack_combine_kernel(
 
 
 @triton.jit
+def _a2a_gate_sigmoid(x):
+    # aiter's `_sigmoid` (fusions/fused_sigmoid_mul's), written out so this
+    # module needs no private aiter import: the expression must stay identical
+    # to it for the gated combine to match the gate kernel bit for bit.
+    return 1.0 / (1.0 + tl.exp2(-(x * 1.44269504089)))
+
+
+@triton.jit
+def _dcp_a2a_unpack_combine_gate_kernel(
+    recv_ptr,
+    out_ptr,
+    gate_ptr,  # [B, H_LOCAL * HEAD_DIM] bf16, unit column stride
+    recv_stride_n,
+    recv_stride_b,
+    recv_stride_h,
+    out_stride_b,
+    out_stride_h,
+    gate_stride_b,
+    N_RANKS,
+    HEAD_DIM: tl.constexpr,
+    LSE_PACK: tl.constexpr,
+    N_ROUNDED: tl.constexpr,
+):
+    """``_dcp_a2a_unpack_combine_kernel`` then the output gate, in one launch
+    (ATOM_FUSB_A2A_GATE): out = bf16(bf16(merge) * sigmoid(gate)), the two
+    roundings the combine and aiter's fused_sigmoid_mul made as two kernels.
+
+    The merge below is ``_dcp_a2a_combine_kernel``'s (packed LSE, no LSE
+    output), statement for statement; that kernel is left as it is so the
+    builds without this switch do not change. Keep the two in step.
+    """
+    b = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    n = tl.arange(0, N_ROUNDED)
+    valid = n < N_RANKS
+    n_safe = tl.where(valid, n, 0).to(tl.int64)
+    base = recv_ptr + n_safe * recv_stride_n + b * recv_stride_b + h * recv_stride_h
+    lse_ptr = base + HEAD_DIM
+    if LSE_PACK == 1:
+        lse = tl.load(lse_ptr, mask=valid, other=float("-inf"))
+        lse = lse.to(tl.float32)
+    else:
+        hi = tl.load(lse_ptr, mask=valid, other=0).to(tl.uint16, bitcast=True)
+        lo = tl.load(lse_ptr + 1, mask=valid, other=0).to(tl.uint16, bitcast=True)
+        bits = (hi.to(tl.uint32) << 16) | lo.to(tl.uint32)
+        lse = bits.to(tl.float32, bitcast=True)
+        lse = tl.where(valid, lse, float("-inf"))
+    lse_is_nan = lse != lse  # noqa: PLR0124
+    lse = tl.where(lse_is_nan | (lse == float("inf")), float("-inf"), lse)
+    lse_max = tl.max(lse, axis=0)
+    lse_max = tl.where(lse_max == float("-inf"), 0.0, lse_max)
+    global_lse = tl.log(tl.sum(tl.exp(lse - lse_max), axis=0)) + lse_max
+    factor = tl.exp(lse - global_lse)
+    factor = tl.where((factor != factor) | (~valid), 0.0, factor)  # noqa: PLR0124
+    d = tl.arange(0, HEAD_DIM)
+    vals = tl.load(base[:, None] + d[None, :], mask=valid[:, None], other=0.0).to(
+        tl.float32
+    )
+    vals = tl.where(factor[:, None] == 0.0, 0.0, vals)
+    acc = tl.sum(vals * factor[:, None], axis=0)
+    # The combine's bf16 store and the gate kernel's fp32 load of it.
+    x = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+    g = tl.load(gate_ptr + b * gate_stride_b + h * HEAD_DIM + d).to(tl.float32)
+    tl.store(
+        out_ptr + b * out_stride_b + h * out_stride_h + d,
+        (x * _a2a_gate_sigmoid(g)).to(out_ptr.dtype.element_ty),
+    )
+
+
+@triton.jit
 def _dcp_a2a_unpack_combine_quant_kernel(
     recv_ptr,  # [N, B, H_LOCAL, D + LSE_PACK]  N = source rank (KV shard)
     out_ptr,  # [B, H_LOCAL, D] fp8
@@ -831,6 +901,28 @@ def cp_lse_a2a_head_major(
     return (out, out_lse) if return_lse else out
 
 
+def _a2a_gate_fits(gate, rows, width, dtype) -> bool:
+    """Whether the gated combine can read ``gate`` for ``rows`` x ``width``
+    output rows: the merge's dtype, at least those rows, unit column stride."""
+    return (
+        gate.dtype == dtype == torch.bfloat16
+        and gate.dim() == 2
+        and gate.shape[0] >= rows
+        and gate.shape[1] == width
+        and gate.stride(1) == 1
+    )
+
+
+def _a2a_gate_fallback(merged, gate):
+    """The gate kernel after the merge, for a call the gated combine cannot
+    serve: ``sigmoid(gate) * merged`` in ``merged``'s ``[B, H, D]`` shape."""
+    from atom.model_ops.triton_fused_sigmoid_mul_quant import sigmoid_mul
+
+    rows = merged.shape[0]
+    flat = merged.reshape(rows, -1)
+    return sigmoid_mul(flat, gate[:rows]).view(merged.shape)
+
+
 def cp_lse_a2a(
     cp_attn_out,
     cp_attn_lse,
@@ -838,6 +930,7 @@ def cp_lse_a2a(
     return_lse: bool = False,
     owned_counts=None,
     quant_dtype=None,
+    gate=None,
 ):
     """A2A backend: pack -> one all-to-all -> local LSE combine.
 
@@ -858,7 +951,15 @@ def cp_lse_a2a(
             ``scale is None`` in the return means the output came back
             UNQUANTIZED and the caller must quantize as before; that is the
             single-rank shortcut below, not an error.
+        gate: ``[B, H_local * D]`` bf16 output gate (ATOM_FUSB_A2A_GATE): the
+            call returns ``sigmoid(gate) * merge`` from the combine kernel, as
+            the merge followed by aiter's gate kernel would, bit for bit. Only
+            with a bf16 merge, no LSE and no quant; the single-rank shortcut
+            gates with the gate kernel.
     """
+    assert gate is None or (
+        quant_dtype is None and not return_lse
+    ), "cp_lse_a2a: the gated combine emits bf16 rows only"
     # Checked before the single-rank shortcut, not after: that path returns
     # early, so an assertion below it would let the one caller combination this
     # function cannot serve slip through with the LSE silently dropped.
@@ -871,6 +972,8 @@ def cp_lse_a2a(
         if quant_dtype is not None:
             # Nothing to combine, so there is no kernel to fold the quant into.
             return cp_attn_out, None
+        if gate is not None:
+            return _a2a_gate_fallback(cp_attn_out, gate)
         return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     b, h_total, head_dim = cp_attn_out.shape
@@ -945,6 +1048,42 @@ def cp_lse_a2a(
         return out, out_scale
 
     out = torch.empty((b, h_local, head_dim), dtype=dtype, device=dev)
+    if gate is not None:
+        if not _a2a_gate_fits(gate, b, h_local * head_dim, dtype):
+            _dcp_a2a_unpack_combine_kernel[(b, h_local)](
+                recv,
+                out,
+                send,
+                recv.stride(0),
+                recv.stride(1),
+                recv.stride(2),
+                out.stride(0),
+                out.stride(1),
+                0,
+                0,
+                n_ranks,
+                HEAD_DIM=head_dim,
+                LSE_PACK=pack,
+                N_ROUNDED=triton.next_power_of_2(n_ranks),
+                WRITE_LSE=False,
+            )
+            return _a2a_gate_fallback(out, gate)
+        _dcp_a2a_unpack_combine_gate_kernel[(b, h_local)](
+            recv,
+            out,
+            gate,
+            recv.stride(0),
+            recv.stride(1),
+            recv.stride(2),
+            out.stride(0),
+            out.stride(1),
+            gate.stride(0),
+            n_ranks,
+            HEAD_DIM=head_dim,
+            LSE_PACK=pack,
+            N_ROUNDED=triton.next_power_of_2(n_ranks),
+        )
+        return out
     out_lse = (
         torch.empty((b, h_local), dtype=torch.float32, device=dev)
         if return_lse
@@ -1651,7 +1790,10 @@ def dcp_lse_merge(
     ``gate`` is a callable a bf16 mailbox merge calls for an output gate
     [tokens, heads * dim] when its combine can apply one; it then returns the
     gated rows, ``sigmoid(gate) * merge`` rounded once. A merge that does not
-    call it leaves the gate to the caller.
+    call it leaves the gate to the caller. With ATOM_FUSB_A2A_GATE a bf16
+    mailbox merge that falls back to all-to-all (a step past the mailbox's
+    rows) calls it too, and its combine returns the gated rows the merge and
+    the gate kernel would have made, bit for bit.
     """
     if backend == "mailbox":
         merged = _dcp_mailbox_merge(
@@ -1661,12 +1803,23 @@ def dcp_lse_merge(
             return merged
         backend = "a2a"
     if backend == "a2a":
+        # A gate offered here was for the mailbox: with ATOM_FUSB_A2A_GATE the
+        # all-to-all's combine takes it instead (a bf16 merge only).
+        gated = {}
+        if (
+            gate is not None
+            and quant_dtype is None
+            and envs.ATOM_FUSB_A2A_GATE
+            and cp_attn_out.dtype == torch.bfloat16
+        ):
+            gated["gate"] = gate()
         return cp_lse_a2a(
             cp_attn_out,
             cp_attn_lse,
             cp_group,
             owned_counts=owned_counts,
             quant_dtype=quant_dtype,
+            **gated,
         )
     assert (
         quant_dtype is None
