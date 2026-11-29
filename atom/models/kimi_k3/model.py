@@ -155,14 +155,29 @@ def _log_row_tail_group_rs():
 
 
 @lru_cache(maxsize=1)
-def _log_qkvg_merged(width: int, k: int, max_rows: int):
+def _log_qkvg_merged(width: int, k: int, max_rows: int, wide: tuple[int, int] | None):
     logging.getLogger("atom").info(
         "ATOM_FUSB_QKVG: sparse layers run fused_qkv_a and g_proj as one "
-        "[%d, %d] GEMM on steps of at most %d rows",
+        "[%d, %d] GEMM on steps of at most %d rows%s",
         width,
         k,
         max_rows,
+        "" if wide is None else f" and of {wide[0]}-{wide[1]} rows",
     )
+
+
+def parse_qkvg_wide_rows(spec: str) -> tuple[int, int] | None:
+    """``ATOM_FUSB_QKVG_WIDE_ROWS`` "<lo>-<hi>" -> (lo, hi), or None when
+    empty. 0 < lo <= hi."""
+    if not spec:
+        return None
+    try:
+        lo, hi = (int(x) for x in spec.split("-"))
+    except ValueError as e:
+        raise ValueError(f"ATOM_FUSB_QKVG_WIDE_ROWS={spec!r}: want <lo>-<hi>") from e
+    if not 0 < lo <= hi:
+        raise ValueError(f"ATOM_FUSB_QKVG_WIDE_ROWS={spec!r}: want 0 < lo <= hi")
+    return lo, hi
 
 
 @lru_cache(maxsize=1)
@@ -1360,6 +1375,15 @@ class _QkvgMerge(nn.Module):
     # the decode buckets aiter's Kimi BF16 table has N = 3808 rows for
     MAX_ROWS = 48
 
+    def serves(self, rows: int) -> bool:
+        """Whether a step of ``rows`` rows runs the merged GEMM: at most
+        ``MAX_ROWS``, or inside ATOM_FUSB_QKVG_WIDE_ROWS (C48's wide decode
+        steps, where aiter's table has N = 3808 rows for)."""
+        if rows <= self.MAX_ROWS:
+            return True
+        wide = parse_qkvg_wide_rows(envs.ATOM_FUSB_QKVG_WIDE_ROWS)
+        return wide is not None and wide[0] <= rows <= wide[1]
+
     def __init__(self, attn: nn.Module):
         super().__init__()
         self._attn = (attn,)  # a tuple: not a child of this module
@@ -1383,7 +1407,12 @@ class _QkvgMerge(nn.Module):
         g.weight.data = merged[self.split :]
         self.weight = merged
         self.ready = True
-        _log_qkvg_merged(self.width, merged.shape[1], self.MAX_ROWS)
+        _log_qkvg_merged(
+            self.width,
+            merged.shape[1],
+            self.MAX_ROWS,
+            parse_qkvg_wide_rows(envs.ATOM_FUSB_QKVG_WIDE_ROWS),
+        )
 
 
 def _qkvg_refusal(attn, a, g) -> str:
@@ -1679,7 +1708,8 @@ class KimiFullAttention(nn.Module):
 
         ``with_gate`` (`kimi_k3_dsa_front_qkvg`, ATOM_FUSB_QKVG): the first is
         ``[fused_qkv_a | g_proj]`` over every row, one GEMM on a step of at
-        most ``_QkvgMerge.MAX_ROWS`` rows. ATOM_FUSB_SKIP_WQB: on a step the
+        most ``_QkvgMerge.MAX_ROWS`` rows (or of ATOM_FUSB_QKVG_WIDE_ROWS'
+        rows). ATOM_FUSB_SKIP_WQB: on a step the
         mono launch serves the indexer, the last is left unwritten."""
 
         def norms(q_c, kv_c):
@@ -1707,7 +1737,7 @@ class KimiFullAttention(nn.Module):
         if plan is None or not plan.front:
             rows = hidden_states.shape[0]
             merge = self._qkvg_merge if with_gate else None
-            if merge is not None and rows <= merge.MAX_ROWS:
+            if merge is not None and merge.serves(rows):
                 out = tgemm.mm(hidden_states, merge.weight, None, otype=dtypes.bf16)
                 projected = out[:, : merge.split]
             else:

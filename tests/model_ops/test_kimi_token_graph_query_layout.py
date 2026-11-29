@@ -164,6 +164,7 @@ def runtime(monkeypatch):
         ATOM_DSA_ROW_PARALLEL_PREFILL=False,
         ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT=True,
         ATOM_FUSB_QKVG=False,
+        ATOM_FUSB_QKVG_WIDE_ROWS="",
         ATOM_FUSB_SKIP_WQB=False,
     )
     normed = []
@@ -223,7 +224,13 @@ def runtime(monkeypatch):
     # ATOM_FUSB_QKVG's merge, whole (its class attributes too).
     _load(
         "atom/models/kimi_k3/model.py",
-        {"_QkvgMerge", "_qkvg_refusal", "_mono_serves", "_log_qkvg_merged"},
+        {
+            "_QkvgMerge",
+            "_qkvg_refusal",
+            "_mono_serves",
+            "_log_qkvg_merged",
+            "parse_qkvg_wide_rows",
+        },
         namespace,
     )
     receiver = {
@@ -391,9 +398,7 @@ def test_the_native_engine_kwargs_opt_layers_in_under_dcp(runtime, dcp):
         model="m", tensor_parallel_size=8, decode_context_parallel_size=dcp
     )._get_engine_kwargs()
     runtime.config.parallel_config = kwargs["parallel_config"]
-    runtime.config.decode_context_parallel_size = kwargs[
-        "decode_context_parallel_size"
-    ]
+    runtime.config.decode_context_parallel_size = kwargs["decode_context_parallel_size"]
     runtime.envs.ATOM_DSA_ROW_PARALLEL_PREFILL = True
     owner = runtime.make()
     assert getattr(owner.attn.impl, "dsa_row_parallel", False) is (dcp > 1)
@@ -652,6 +657,41 @@ def test_a_longer_step_runs_the_two_gemms_into_the_same_layout(runtime):
     for got, want in zip(longer, short):
         assert got.shape == want.shape and got.is_contiguous()
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "spec,one_gemm",
+    [("", False), ("9-16", False), ("1-7", False), ("8-8", True), ("1-256", True)],
+)
+def test_the_wide_row_range_moves_a_longer_step_onto_the_merged_gemm(
+    runtime, spec, one_gemm
+):
+    """ATOM_FUSB_QKVG_WIDE_ROWS: a step above MAX_ROWS runs the one GEMM when
+    its row count is in the range, else the two GEMMs. Same outputs either way
+    (integer data: exact)."""
+    owner, hidden, calls = _qkvg(runtime)
+    merge = owner._qkvg_merge
+    merge.process_weights_after_loading()
+    want = owner.dsa_front(hidden, with_gate=True)
+    merge.MAX_ROWS = 7  # the 8-row step is past the built-in cap
+    runtime.envs.ATOM_FUSB_QKVG_WIDE_ROWS = spec
+    calls.clear()
+    got = owner.dsa_front(hidden, with_gate=True)
+    first = [("tgemm", 8, 22)] if one_gemm else [("fused", 8, False), ("g", 8, False)]
+    assert calls == first + [("wq_b", 8, False)]
+    for g, w in zip(got, want):
+        assert g.shape == w.shape and torch.equal(g, w)
+
+
+@pytest.mark.parametrize("spec", ["256", "0-10", "20-10", "a-b"])
+def test_a_malformed_wide_row_range_is_refused(runtime, spec):
+    owner, hidden, _ = _qkvg(runtime)
+    merge = owner._qkvg_merge
+    merge.process_weights_after_loading()
+    merge.MAX_ROWS = 7
+    runtime.envs.ATOM_FUSB_QKVG_WIDE_ROWS = spec
+    with pytest.raises(ValueError):
+        owner.dsa_front(hidden, with_gate=True)
 
 
 def test_the_plain_front_op_keeps_its_calls_beside_the_merge(runtime):

@@ -798,6 +798,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # this, such a step skips the GEMM. Bit-exact. On by default; 0 projects
     # it on every step.
     "ATOM_FUSB_SKIP_WQB": lambda: os.getenv("ATOM_FUSB_SKIP_WQB", "1") == "1",
+    # ATOM_FUSB_QKVG's merged GEMM also on steps of "<lo>-<hi>" rows, beside
+    # those of at most 48: C48's wide decode steps then run it, without the
+    # torch.cat the two-GEMM path ends in (C48 in-graph: -9.3 / -15.5 / -13.0
+    # us a DSA layer at 132 / 180 / 252 rows). Needs aiter's Kimi BF16 table
+    # rows for N = 3808, K = 7168 over that range (16-row granules, 144-256);
+    # without them aiter's untuned default runs. Numerics as QKVG's (another
+    # GEMM kernel). Default "129-256"; empty keeps the two GEMMs past 48 rows.
+    "ATOM_FUSB_QKVG_WIDE_ROWS": lambda: os.getenv(
+        "ATOM_FUSB_QKVG_WIDE_ROWS", "129-256"
+    ),
     # DCP decode whose mailbox merge declines the step (more rows than its
     # workspace, C48's wide steps) and falls back to all-to-all: with this, the
     # all-to-all's unpack-combine kernel also applies the layer's output gate,

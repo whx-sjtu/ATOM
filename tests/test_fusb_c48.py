@@ -33,6 +33,15 @@ def test_the_gate_switch_is_on_by_default(monkeypatch):
     assert envs.ATOM_FUSB_A2A_GATE is False
 
 
+def test_the_qkvg_wide_rows_default_to_c48s_window(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_FUSB_QKVG_WIDE_ROWS", raising=False)
+    assert envs.ATOM_FUSB_QKVG_WIDE_ROWS == "129-256"
+    monkeypatch.setenv("ATOM_FUSB_QKVG_WIDE_ROWS", "")
+    assert envs.ATOM_FUSB_QKVG_WIDE_ROWS == ""
+
+
 class _Gate:
     """The gate callable a DCP decode hands its merge."""
 
