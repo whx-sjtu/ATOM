@@ -277,6 +277,7 @@ class PrefillDelayer:
         "_prev_pending",
         "_prev_prefillable",
         "_prev_running_dec",
+        "_queued_requests",
         # buffer / episode state
         "_rank",
         "_reduce_buf",
@@ -299,6 +300,7 @@ class PrefillDelayer:
         "_stat_hold_decode_interval",
         "_stat_log_every",
         "admit_policy",
+        "busy_queue",
         "cpu_group",
         "dp_size",
         "kv_high_watermark",
@@ -306,6 +308,7 @@ class PrefillDelayer:
         "max_queue_ms",
         "partial_max_ticks",
         "prefill_decode_interval",
+        "prefill_decode_interval_busy",
         "prefill_decode_interval_partial",
         "rank_prefill_costs",
         "stall_ticks",
@@ -328,6 +331,8 @@ class PrefillDelayer:
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
         prefill_decode_interval_partial: int | None = None,
+        prefill_decode_interval_busy: int | None = None,
+        busy_queue: int = 2,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
         clock=time.perf_counter,
@@ -400,6 +405,23 @@ class PrefillDelayer:
         else:
             prefill_decode_interval_partial = None
         self.prefill_decode_interval_partial = prefill_decode_interval_partial
+        # The interval armed instead when at least `busy_queue` requests wait
+        # on the arming tick. Local (DP=1) only: the queue length is this
+        # rank's, so under DP the ranks would arm different countdowns.
+        if (
+            prefill_decode_interval_busy is not None
+            and prefill_decode_interval
+            and dp_size == 1
+            and cpu_group is None
+        ):
+            prefill_decode_interval_busy = min(
+                prefill_decode_interval, max(1, prefill_decode_interval_busy)
+            )
+        else:
+            prefill_decode_interval_busy = None
+        self.prefill_decode_interval_busy = prefill_decode_interval_busy
+        self.busy_queue = max(1, int(busy_queue))
+        self._queued_requests = 0
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:
         #   slot 0 = prefillable        (SUM → n_prefillable)
@@ -516,6 +538,8 @@ class PrefillDelayer:
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
             f"prefill_decode_interval_partial={self.prefill_decode_interval_partial} "
+            f"prefill_decode_interval_busy={self.prefill_decode_interval_busy}"
+            f"@{self.busy_queue} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -562,6 +586,7 @@ class PrefillDelayer:
         arrived_requests: int = 0,
         next_completion_steps: int | None = None,
         admittable_requests: int | None = None,
+        queued_requests: int = 0,
     ) -> PrefillDecision:
         """Whether this rank may admit new prefills this tick (FIRE), and how
         many ranks have prefill to admit.
@@ -649,6 +674,8 @@ class PrefillDelayer:
         self._reduce_buf[6] = 1 if queue_hot else 0
         self._reduce_buf[7] = 1 if self._prefill_executed_since_last_decision else 0
         self._reduce_buf[8] = int(arrived_requests)
+        # local only (the busy interval is DP=1 only): not reduced
+        self._queued_requests = int(queued_requests)
         self._reduce_buf[9] = 1 if blocked else 0
         self._reduce_buf[10] = 1 if unreachable else 0
         if self._cost_slots:
@@ -753,11 +780,15 @@ class PrefillDelayer:
         # allocation, remote-KV handling, or queue changes may still produce a
         # decode/empty batch, which must not start a decode-protection window.
         if prefill_ran_n > 0:
-            self._decode_interval_remaining = (
-                self.prefill_decode_interval_partial
-                if self.prefill_decode_interval_partial is not None and any_partial
-                else self.prefill_decode_interval
-            )
+            interval = self.prefill_decode_interval
+            if self.prefill_decode_interval_partial is not None and any_partial:
+                interval = min(interval, self.prefill_decode_interval_partial)
+            if (
+                self.prefill_decode_interval_busy is not None
+                and self._queued_requests >= self.busy_queue
+            ):
+                interval = min(interval, self.prefill_decode_interval_busy)
+            self._decode_interval_remaining = interval
 
         # First call fires unconditionally (one-time warmup seed).
         if self._first:

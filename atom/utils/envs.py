@@ -1940,6 +1940,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
     ),
+    # Shortest-first admission: order `waiting` by the prefill tokens each
+    # request would compute (memoised prefix probe), except requests that own
+    # blocks (tier resumes) and requests waiting at least this many seconds,
+    # which keep arrival order ahead of the rest. 0 (default) keeps FIFO.
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
+        0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
+    ),
+    # With an interval set and DP=1: the interval armed instead after a prefill
+    # when at least ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE requests wait
+    # (clamped to 1..interval). Unset keeps one interval. Off by default.
+    "ATOM_PREFILL_DECODE_INTERVAL_BUSY": lambda: (
+        None
+        if os.getenv("ATOM_PREFILL_DECODE_INTERVAL_BUSY", "").strip() == ""
+        else int(os.getenv("ATOM_PREFILL_DECODE_INTERVAL_BUSY"))
+    ),
+    "ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE": lambda: max(
+        1, int(os.getenv("ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE", "2") or "2")
+    ),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.

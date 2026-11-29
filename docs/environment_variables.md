@@ -113,6 +113,8 @@ make duplicate prefill useful. Pure-attention models do not use checkpoint waits
 | **ATOM_PREFILL_DECODE_INTERVAL** | int | 0 | Protect this many scheduler passes after an executed prefill. Ignored with `--prefill-admit-policy adaptive`. On DP=1, PP=1, a positive value also enables local coalescing when the master switch is on; `0` leaves TP scheduling unchanged. On DP>1, `0` disables only the interval. |
 | **ATOM_PREFILL_DECODE_INTERVAL_PARTIAL** | int | unset | With an interval set: the interval armed instead after a prefill that leaves a chunked prefill in progress (clamped to 1..interval), so a backlog drains in fewer decode passes. Unset keeps one interval. |
 | **ATOM_SCHED_PARTIAL_RESERVE_TOKENS** | int | 0 | While a chunked prefill is in progress, leave up to this many tokens of the step budget to waiting requests (as many as the head of `waiting` would compute), so they are admitted beside the long prefill. `0` disables. |
+| **ATOM_SCHED_SHORTEST_FIRST_AGE_S** | float | 0 | Shortest-first admission: `waiting` is ordered by the prefill tokens each request would compute (memoised prefix probe); requests that own blocks (tier resumes) and requests waiting at least this many seconds keep arrival order ahead of the rest. `0` keeps FIFO. |
+| **ATOM_PREFILL_DECODE_INTERVAL_BUSY** | int | unset | With an interval set and DP=1: the interval armed instead after a prefill when at least `ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE` (default 2) requests wait (clamped to 1..interval). Unset keeps one interval. |
 | **ATOM_PREFILL_DELAYER_DEBUG** | bool | false | Per-tick FIRE/HOLD debug logging. |
 | **ATOM_PREFILL_DELAYER_LOG_EVERY** | int | 1000 | Emit aggregate stats (per-exit fire counts + hold rate) every N decisions (0 disables). |
 
