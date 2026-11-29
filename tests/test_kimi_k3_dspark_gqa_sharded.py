@@ -20,18 +20,19 @@ except ImportError as _e:  # pragma: no cover - environment, not the code
 
     skip_if_dependency_missing(_e, "the DSpark drafts import AITER")
 
-from test_kimi_k3_dspark_sharded_markov import (  # noqa: E402,F401  (fixtures)
-    B,
-    H,
-    RANK,
-    SHARD,
-    T,
-    TP,
-    _reference,
-    _whole_vocab,
-    base,
-    ops,
+import test_kimi_k3_dspark_sharded_markov as mla_tests
+
+# The MLA draft's fixtures and sizes, so both flavors run the same checks.
+ops, base = mla_tests.ops, mla_tests.base
+B, H, RANK, SHARD, T, TP = (
+    mla_tests.B,
+    mla_tests.H,
+    mla_tests.RANK,
+    mla_tests.SHARD,
+    mla_tests.T,
+    mla_tests.TP,
 )
+_reference, _whole_vocab = mla_tests._reference, mla_tests._whole_vocab
 
 GQA = [KimiK3DSparkGQA, KimiK3DSparkGQASWA]
 HIDDEN, TAPS, N = 8, 3, 5
@@ -40,8 +41,13 @@ HIDDEN, TAPS, N = 8, 3, 5
 @pytest.mark.parametrize("cls", GQA + [KimiK3DSpark])
 def test_every_kimi_draft_runs_the_one_sharded_head(cls):
     assert issubclass(cls, KimiK3DSparkShardedHead)
-    for name in ("head_and_sample", "_sharded_markov_greedy", "_sample_block_sharded",
-                 "_can_shard_context_proj", "_gather_context"):
+    for name in (
+        "head_and_sample",
+        "_sharded_markov_greedy",
+        "_sample_block_sharded",
+        "_can_shard_context_proj",
+        "_gather_context",
+    ):
         assert getattr(cls, name) is getattr(KimiK3DSparkShardedHead, name), name
     # a draft built without __init__ keeps the replicated projection and the whole-logits gather
     assert cls.sharded_markov is False and cls.context_proj_sharded is False
@@ -55,14 +61,17 @@ class _Group:
         self.calls.append((tuple(t.shape), use_custom, dim))
         cols = HIDDEN // TP
         return torch.cat(
-            [self.x @ self.weight[r * cols : (r + 1) * cols].t() for r in range(TP)], dim=dim
+            [self.x @ self.weight[r * cols : (r + 1) * cols].t() for r in range(TP)],
+            dim=dim,
         )
 
 
 @pytest.mark.parametrize("cls", GQA)
 @pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "replicated"])
 def test_the_gqa_context_is_the_whole_fc(monkeypatch, cls, sharded):
-    weight = torch.randn(HIDDEN, TAPS * HIDDEN, generator=torch.Generator().manual_seed(0))
+    weight = torch.randn(
+        HIDDEN, TAPS * HIDDEN, generator=torch.Generator().manual_seed(0)
+    )
     group = _Group(weight)
     monkeypatch.setattr(kimi_k3_dspark, "get_tp_group", lambda: group)
     model = cls.__new__(cls)
@@ -78,7 +87,9 @@ def test_the_gqa_context_is_the_whole_fc(monkeypatch, cls, sharded):
     model.fc = fc
     model.hidden_norm = lambda x: x * 2
     taps = [torch.randn(N, HIDDEN) for _ in range(TAPS)]
-    torch.testing.assert_close(model.project_context(taps), (torch.cat(taps, -1) @ weight.t()) * 2)
+    torch.testing.assert_close(
+        model.project_context(taps), (torch.cat(taps, -1) @ weight.t()) * 2
+    )
     from atom.utils import envs
 
     want = [((N, HIDDEN // TP), envs.ATOM_USE_CUSTOM_ALL_GATHER, -1)] if sharded else []
@@ -88,7 +99,12 @@ def test_the_gqa_context_is_the_whole_fc(monkeypatch, cls, sharded):
 @pytest.mark.parametrize("cls", GQA)
 @pytest.mark.parametrize(
     "flag, tp, sp, on",
-    [(None, 8, False, True), ("0", 8, False, False), ("1", 1, False, False), ("1", 8, True, False)],
+    [
+        (None, 8, False, True),
+        ("0", 8, False, False),
+        ("1", 1, False, False),
+        ("1", 8, True, False),
+    ],
     ids=["default on", "off", "tp 1", "ulysses sp"],
 )
 def test_when_the_gqa_fc_is_sharded(monkeypatch, cls, flag, tp, sp, on):
@@ -96,7 +112,9 @@ def test_when_the_gqa_fc_is_sharded(monkeypatch, cls, flag, tp, sp, on):
         monkeypatch.delenv("ATOM_DSPARK_SHARDED_CONTEXT_PROJ", raising=False)
     else:
         monkeypatch.setenv("ATOM_DSPARK_SHARDED_CONTEXT_PROJ", flag)
-    monkeypatch.setattr(kimi_k3_dspark, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
+    monkeypatch.setattr(
+        kimi_k3_dspark, "get_tp_group", lambda: SimpleNamespace(world_size=tp)
+    )
     monkeypatch.setattr(kimi_k3_dspark, "sp_is_enabled", lambda: sp)
     model = cls.__new__(cls)
     model.hidden_size = 7168
@@ -110,8 +128,11 @@ def _gqa_model(cls, sharded=True, sampling=None):
     model.sharded_markov = sharded
     model.draft_sampling = sampling
     model.lm_head = SimpleNamespace(
-        tp_size=TP, bias=None, weight=head_w[RANK * SHARD : (RANK + 1) * SHARD],
-        vocab_start_idx=RANK * SHARD, full=head_w,
+        tp_size=TP,
+        bias=None,
+        weight=head_w[RANK * SHARD : (RANK + 1) * SHARD],
+        vocab_start_idx=RANK * SHARD,
+        full=head_w,
     )
     model.markov_head = SimpleNamespace(
         fused_sample=True,
@@ -123,7 +144,7 @@ def _gqa_model(cls, sharded=True, sampling=None):
 
 @pytest.mark.parametrize("cls", GQA)
 def test_the_gqa_greedy_block_samples_off_this_ranks_shard(ops, base, cls):
-    calls, group = ops
+    calls, _ = ops
     model = _gqa_model(cls)
     out = torch.randn(B * T, H)
     anchor = torch.tensor([1, 7, 30])
@@ -137,5 +158,8 @@ def test_the_gqa_greedy_block_samples_off_this_ranks_shard(ops, base, cls):
 def test_the_gqa_switch_off_keeps_the_base_head(ops, base, cls):
     calls, _ = ops
     model = _gqa_model(cls, sharded=False)
-    assert model.head_and_sample(torch.randn(B * T, H), torch.zeros(B), T) == ("base", None)
+    assert model.head_and_sample(torch.randn(B * T, H), torch.zeros(B), T) == (
+        "base",
+        None,
+    )
     assert calls == [] and base == [False]

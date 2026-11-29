@@ -85,7 +85,7 @@ def ring_table_cols(ring_tokens: int, window: int, rows: int, page_tokens: int) 
 @functools.cache
 def _flydsl_import_error() -> str | None:
     try:
-        import flydsl.compiler  # noqa: F401
+        import flydsl.compiler
         import flydsl.expr  # noqa: F401
 
         from atom.model_ops.attentions import flydsl_swa_gqa_gfx950  # noqa: F401
@@ -305,9 +305,13 @@ class DSparkGQAWindowFlyDSLRingRead:
             page_tokens=page_tokens,
         )
         if reason is not None:
-            raise ValueError(f"the FlyDSL SWA draft read cannot serve this deployment: {reason}")
+            raise ValueError(
+                f"the FlyDSL SWA draft read cannot serve this deployment: {reason}"
+            )
         if ring_tokens % page_tokens:
-            raise ValueError(f"ring of {ring_tokens} tokens is not whole {page_tokens}-token pages")
+            raise ValueError(
+                f"ring of {ring_tokens} tokens is not whole {page_tokens}-token pages"
+            )
         self.max_bs = max_bs
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
@@ -362,7 +366,12 @@ class DSparkGQAWindowFlyDSLRingRead:
                 f"the V plane sits {v_off} bytes from the K plane; the kernel "
                 "needs it after K, 16-byte aligned, within 2 GiB"
             )
-        return k_cache.stride(0) * es, k_cache.stride(2) * es, k_cache.stride(1) * es, v_off
+        return (
+            k_cache.stride(0) * es,
+            k_cache.stride(2) * es,
+            k_cache.stride(1) * es,
+            v_off,
+        )
 
     def check_cache(self, k_cache, v_cache) -> None:
         """Refuse a ring the kernel cannot address, then compile before any
@@ -380,7 +389,13 @@ class DSparkGQAWindowFlyDSLRingRead:
         for reqs in sorted({1, TPC8_MIN_REQS, min(self.max_bs, TPC8_MIN_REQS)}):
             if reqs > self.max_bs:
                 continue
-            q = torch.zeros(reqs * self.T, self.num_heads, HEAD_DIM, dtype=torch.bfloat16, device=dev)
+            q = torch.zeros(
+                reqs * self.T,
+                self.num_heads,
+                HEAD_DIM,
+                dtype=torch.bfloat16,
+                device=dev,
+            )
             self._seq_lens[:reqs].fill_(self.T)
             self._kmin[:reqs].zero_()
             self._tables[:reqs].zero_()
@@ -462,7 +477,9 @@ class DSparkGQAWindowFlyDSLRingRead:
             bs,
             torch.cuda.current_stream(q.device),
         )
-        out = torch.empty(rows, self.num_heads, HEAD_DIM, dtype=torch.bfloat16, device=q.device)
+        out = torch.empty(
+            rows, self.num_heads, HEAD_DIM, dtype=torch.bfloat16, device=q.device
+        )
         _swa_gqa_combine[(bs * T, self.num_heads)](
             out,
             self._po,

@@ -62,7 +62,9 @@ def _walk(sl, km, tb, T, b):
 @pytest.mark.parametrize("mode", ["normal", "short", "hole"])
 def test_shifted_metadata_reads_each_rows_window_from_the_ring(T, mode):
     reqs, slots_total = 6, 9
-    slots, anchors, bp, tags, R = _batch(reqs, T, slots_total, mode, seed=T * 10 + len(mode))
+    slots, anchors, bp, tags, R = _batch(
+        reqs, T, slots_total, mode, seed=T * 10 + len(mode)
+    )
     avail = ring_window_avail(tags, slots, anchors, W)
     ncol = fly.ring_table_cols(R, W, T, E)
     sl = torch.zeros(reqs, dtype=torch.int32)
@@ -114,11 +116,25 @@ def test_tile_plan_matches_vllm():
 
 
 def test_config_gate():
-    ok = dict(num_heads=12, num_kv_heads=2, head_size=64, block_rows=5, window=W,
-              kv_dtype=torch.float8_e4m3fn, page_tokens=E, check_device=False)
+    ok = {
+        "num_heads": 12,
+        "num_kv_heads": 2,
+        "head_size": 64,
+        "block_rows": 5,
+        "window": W,
+        "kv_dtype": torch.float8_e4m3fn,
+        "page_tokens": E,
+        "check_device": False,
+    }
     assert fly.flydsl_swa_config_reason(**ok) is None
-    for k, v in (("head_size", 128), ("num_heads", 16), ("block_rows", 17),
-                 ("kv_dtype", torch.float16), ("page_tokens", 40), ("window", 0)):
+    for k, v in (
+        ("head_size", 128),
+        ("num_heads", 16),
+        ("block_rows", 17),
+        ("kv_dtype", torch.float16),
+        ("page_tokens", 40),
+        ("window", 0),
+    ):
         assert fly.flydsl_swa_config_reason(**{**ok, k: v}) is not None, k
 
 
@@ -172,8 +188,18 @@ def test_read_matches_fp32_reference(dtype, T, mode):
     kc = kv[0].view(slots_total * pages, E, HKV, D)
     vc = kv[1].view(slots_total * pages, E, HKV, D)
     read = fly.DSparkGQAWindowFlyDSLRingRead(
-        dev, max_bs=8, num_heads=HQ, num_kv_heads=HKV, block_rows=T, head_size=D,
-        page_tokens=E, ring_tokens=R, kv_dtype=dtype, softmax_scale=D**-0.5, window=W)
+        dev,
+        max_bs=8,
+        num_heads=HQ,
+        num_kv_heads=HKV,
+        block_rows=T,
+        head_size=D,
+        page_tokens=E,
+        ring_tokens=R,
+        kv_dtype=dtype,
+        softmax_scale=D**-0.5,
+        window=W,
+    )
     read.check_cache(kc, vc)
     avail = ring_window_avail(tags, slots, anchors, W)
     read.prepare_ring(slots, bp, avail, reqs, pages)
@@ -197,8 +223,18 @@ def test_graph_replay_reads_the_new_metadata():
     kc = kv[0].view(slots_total * pages, E, HKV, D)
     vc = kv[1].view(slots_total * pages, E, HKV, D)
     read = fly.DSparkGQAWindowFlyDSLRingRead(
-        dev, max_bs=reqs, num_heads=HQ, num_kv_heads=HKV, block_rows=T, head_size=D,
-        page_tokens=E, ring_tokens=R, kv_dtype=dtype, softmax_scale=D**-0.5, window=W)
+        dev,
+        max_bs=reqs,
+        num_heads=HQ,
+        num_kv_heads=HKV,
+        block_rows=T,
+        head_size=D,
+        page_tokens=E,
+        ring_tokens=R,
+        kv_dtype=dtype,
+        softmax_scale=D**-0.5,
+        window=W,
+    )
     read.check_cache(kc, vc)
     one = torch.ones(1, device=dev)
     q = torch.randn(reqs * T, HQ, D, device=dev, dtype=torch.bfloat16)
@@ -217,5 +253,7 @@ def test_graph_replay_reads_the_new_metadata():
         assert torch.equal(out[:n], eager[:n])
         assert torch.isfinite(out.float()).all()
         assert not out[n:].any(), "pad requests' rows are zeros"
-        ref = _reference(q[:n], kv[0], kv[1], slots[: reqs - 2], bp[: reqs - 2], avail, R, D**-0.5)
+        ref = _reference(
+            q[:n], kv[0], kv[1], slots[: reqs - 2], bp[: reqs - 2], avail, R, D**-0.5
+        )
         assert (out[:n].float() - ref).norm() / ref.norm() < 1e-2

@@ -672,7 +672,9 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
         cleared (a block row is not a context row), and every row's window cut
         to what its request's ring holds (`ring_window_avail`)."""
         ring = self.window_ring
-        ring_block_slots(row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots)
+        ring_block_slots(
+            row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots
+        )
         dump = tag_store.shape[0] - 1
         tag_store.index_fill_(0, torch.where(slots >= 0, slots, dump).view(-1), -1)
         avail = ring_window_avail(tags, row_slots, anchors, ring.window)
