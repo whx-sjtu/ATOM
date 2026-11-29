@@ -542,7 +542,99 @@ class K3DSparkDecoderLayer(nn.Module):
         return self.mlp(hidden_states), residual
 
 
-class KimiK3DSpark(DSparkDraftModel):
+class KimiK3DSparkShardedHead:
+    """The TP sharding both Kimi-K3 DSpark drafts share, the MLA preview
+    (`KimiK3DSpark`) and the released GQA one (`kimi_k3_dspark_gqa`):
+
+    * ``ATOM_DSPARK_SHARDED_CONTEXT_PROJ``: the context projection split by
+      output column, each rank projecting ``hidden / tp`` columns and an
+      all-gather rebuilding the row (`_can_shard_context_proj`,
+      `_gather_context`);
+    * ``ATOM_DSPARK_SHARDED_MARKOV``: the greedy block sampled off this rank's
+      vocab shard of the LM head (`head_and_sample`).
+
+    A draft sets ``context_proj_sharded`` and ``sharded_markov`` at
+    construction; one built without ``__init__`` keeps the replicated
+    projection and the whole-logits gather.
+    """
+
+    sharded_markov = False
+    context_proj_sharded = False
+
+    def _can_shard_context_proj(self) -> bool:
+        """Whether every TP rank may project its own ``hidden / tp`` output
+        columns of the context: the taps are the same on every rank (the
+        target's residual stream), which Ulysses SP does not keep."""
+        tp = get_tp_group().world_size
+        return (
+            envs.ATOM_DSPARK_SHARDED_CONTEXT_PROJ
+            and tp > 1
+            and self.hidden_size % tp == 0
+            and not sp_is_enabled()
+        )
+
+    def _gather_context(self, ctx: torch.Tensor) -> torch.Tensor:
+        """The whole ``[N, hidden]`` context from this rank's projection."""
+        if self.context_proj_sharded:
+            ctx = get_tp_group().all_gather(
+                ctx, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER, dim=-1
+            )
+        return ctx
+
+    def head_and_sample(self, out, anchor_ids, num_draft, *, greedy=False):
+        """The base head and greedy block, with the LM head kept sharded where
+        ``_sharded_markov_greedy`` allows: each rank reduces its ``[B, V/tp]``
+        slice of every position to ``(max, id)`` and only those ``[B, 2]``
+        cross ranks -- T small gathers in place of the ``[B * T, V]`` one, and
+        a ``W2`` read of ``V/tp`` rows per position instead of ``V``. The same
+        ids: the logits are the same GEMM's, and both picks take the lowest id
+        among equal maxima (``dspark_markov_argmax_tp``)."""
+        if (greedy or self.draft_sampling is None) and self._sharded_markov_greedy():
+            return self._sample_block_sharded(out, anchor_ids, num_draft), None
+        return super().head_and_sample(out, anchor_ids, num_draft, greedy=greedy)
+
+    def _sharded_markov_greedy(self) -> bool:
+        """Whether the greedy block may run off this rank's vocab shard: the
+        LM head would otherwise take its plain TP path (GEMM + all-gather)."""
+        head, markov = self.lm_head, self.markov_head
+        return (
+            self.sharded_markov
+            and head is not None
+            and head.tp_size > 1
+            and head.bias is None
+            and not sp_is_enabled()
+            and markov.fused_sample
+            and markov_weights_unsupported(
+                markov.markov_w1.weight, markov.markov_w2.weight
+            )
+            is None
+        )
+
+    def _sample_block_sharded(self, out, anchor_ids, num_draft):
+        """``DSparkMarkovHead.sample_block``'s greedy loop and column
+        convention over the sharded logits; returns the drafts ``[B, T]``."""
+        head, markov = self.lm_head, self.markov_head
+        bs = anchor_ids.shape[0]
+        base_logits = tgemm.mm(out, head.weight).view(bs, num_draft, -1)
+        tp_group = get_tp_group()
+        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+        out_ids = anchor_ids.new_empty(bs, num_draft + 1)
+        out_ids[:, 0] = anchor_ids
+        for k in range(num_draft):
+            dspark_markov_argmax_tp(
+                base_logits[:, k],
+                out_ids[:, k],
+                markov.markov_w1.weight,
+                markov.markov_w2.weight,
+                out_ids[:, k + 1],
+                head.vocab_start_idx,
+                tp_group,
+                use_custom=use_custom,
+            )
+        return out_ids[:, 1:]
+
+
+class KimiK3DSpark(KimiK3DSparkShardedHead, DSparkDraftModel):
     """Top-level standalone DSpark draft (MLA backbone + Markov head).
 
     Parameter names match the checkpoint 1:1, so no ``WeightsMapper`` is needed;
@@ -553,12 +645,6 @@ class KimiK3DSpark(DSparkDraftModel):
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
-
-    # Set from its switch at construction; a draft built without `__init__`
-    # keeps the whole-logits gather.
-    sharded_markov = False
-    # Likewise: replicated without `__init__`.
-    context_proj_sharded = False
 
     packed_modules_mapping: ClassVar[dict[str, tuple[str, int]]] = {
         "q_a_proj": ("fused_qkv_a_proj", 0),
@@ -670,18 +756,6 @@ class KimiK3DSpark(DSparkDraftModel):
             )
         return self.context_norm(ctx)
 
-    def _can_shard_context_proj(self) -> bool:
-        """Whether every TP rank may project its own ``hidden / tp`` output
-        columns of the context: the taps are the same on every rank (the
-        target's residual stream), which Ulysses SP does not keep."""
-        tp = get_tp_group().world_size
-        return (
-            envs.ATOM_DSPARK_SHARDED_CONTEXT_PROJ
-            and tp > 1
-            and self.hidden_size % tp == 0
-            and not sp_is_enabled()
-        )
-
     def write_context_rows(self, ctx_hidden, positions, slot_mapping) -> None:
         """One GEMM over the stacked kv rows of every layer instead of one
         full q_a + kv_a projection per layer (ATOM_DSPARK_STACKED_CTX_KV_GEMM)."""
@@ -712,55 +786,3 @@ class KimiK3DSpark(DSparkDraftModel):
         # Runs before the layers' hooks (parent first), so only mark the stack
         # stale; the next context write refills it from the final weights.
         self._ctx_kv_src = None
-
-    def head_and_sample(self, out, anchor_ids, num_draft, *, greedy=False):
-        """The base head and greedy block, with the LM head kept sharded where
-        ``_sharded_markov_greedy`` allows: each rank reduces its ``[B, V/tp]``
-        slice of every position to ``(max, id)`` and only those ``[B, 2]``
-        cross ranks -- T small gathers in place of the ``[B * T, V]`` one, and
-        a ``W2`` read of ``V/tp`` rows per position instead of ``V``. The same
-        ids: the logits are the same GEMM's, and both picks take the lowest id
-        among equal maxima (``dspark_markov_argmax_tp``)."""
-        if (greedy or self.draft_sampling is None) and self._sharded_markov_greedy():
-            return self._sample_block_sharded(out, anchor_ids, num_draft), None
-        return super().head_and_sample(out, anchor_ids, num_draft, greedy=greedy)
-
-    def _sharded_markov_greedy(self) -> bool:
-        """Whether the greedy block may run off this rank's vocab shard: the
-        LM head would otherwise take its plain TP path (GEMM + all-gather)."""
-        head, markov = self.lm_head, self.markov_head
-        return (
-            self.sharded_markov
-            and head is not None
-            and head.tp_size > 1
-            and head.bias is None
-            and not sp_is_enabled()
-            and markov.fused_sample
-            and markov_weights_unsupported(
-                markov.markov_w1.weight, markov.markov_w2.weight
-            )
-            is None
-        )
-
-    def _sample_block_sharded(self, out, anchor_ids, num_draft):
-        """``DSparkMarkovHead.sample_block``'s greedy loop and column
-        convention over the sharded logits; returns the drafts ``[B, T]``."""
-        head, markov = self.lm_head, self.markov_head
-        bs = anchor_ids.shape[0]
-        base_logits = tgemm.mm(out, head.weight).view(bs, num_draft, -1)
-        tp_group = get_tp_group()
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        out_ids = anchor_ids.new_empty(bs, num_draft + 1)
-        out_ids[:, 0] = anchor_ids
-        for k in range(num_draft):
-            dspark_markov_argmax_tp(
-                base_logits[:, k],
-                out_ids[:, k],
-                markov.markov_w1.weight,
-                markov.markov_w2.weight,
-                out_ids[:, k + 1],
-                head.vocab_start_idx,
-                tp_group,
-                use_custom=use_custom,
-            )
-        return out_ids[:, 1:]

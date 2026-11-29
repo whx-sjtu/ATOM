@@ -57,6 +57,7 @@ from atom.model_ops.attentions.dspark_block_attn import (
 )
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
 from atom.model_ops.linear import (
+    ColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -70,6 +71,7 @@ from atom.models.dspark_draft import (
     draft_rope_kwargs,
     linear_out,
 )
+from atom.models.kimi_k3_dspark import KimiK3DSparkShardedHead
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
@@ -303,11 +305,17 @@ def _check_rope_covers(max_model_len: int, rope_rows: int) -> None:
         )
 
 
-class KimiK3DSparkGQA(DSparkDraftModel):
+class KimiK3DSparkGQA(KimiK3DSparkShardedHead, DSparkDraftModel):
     """The Kimi-K3 DSpark GQA draft (the RadixArk SpecForge DFlash checkpoint).
 
     Registered as ``K3DSparkGQAModel``, which `SpeculativeConfig.hf_config_override`
     renames the checkpoint's generic ``DSparkDraftModel`` to.
+
+    Shares the MLA draft's TP sharding (`KimiK3DSparkShardedHead`): under
+    ``ATOM_DSPARK_SHARDED_CONTEXT_PROJ`` the aux fusion ``fc`` is split by
+    output column and gathered before ``hidden_norm``; under
+    ``ATOM_DSPARK_SHARDED_MARKOV`` the greedy block samples off this rank's
+    vocab shard of the LM head.
     """
 
     block_attention_is_mla = False
@@ -356,7 +364,11 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # Aux fusion: [N, hidden * len(target_layer_ids)] -> [N, hidden].
         # Replicated: the aux hidden states arrive replicated, and a
         # row-parallel split would cost an all-reduce every drafting step.
-        self.fc = ReplicatedLinear(
+        # ATOM_DSPARK_SHARDED_CONTEXT_PROJ splits it by output column instead,
+        # gathered in `project_context`.
+        self.context_proj_sharded = self._can_shard_context_proj()
+        fc = ColumnParallelLinear if self.context_proj_sharded else ReplicatedLinear
+        self.fc = fc(
             self.hidden_size * len(config.dspark_target_layer_ids),
             self.hidden_size,
             bias=False,
@@ -388,6 +400,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # Bound by `share_with_target`.
         self.embed_tokens = None
         self.lm_head = None
+        self.sharded_markov = envs.ATOM_DSPARK_SHARDED_MARKOV
 
         # `prepare_paged_block`'s per-request allocation.
         self._alloc_cap = AllocationCap(
@@ -401,6 +414,12 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         self._block_attn = self._build_block_attn(atom_config, self.layers[0].self_attn)
         for layer in self.layers:
             layer.self_attn.use_block_read(self._block_attn)
+
+    def project_context(self, taps):
+        """``hidden_norm(fc(concat(taps)))``, the projection gathered from
+        the ranks' columns when ``fc`` is sharded."""
+        ctx = self._gather_context(linear_out(self.fc(self.concat_taps(taps))))
+        return self.hidden_norm(ctx)
 
     def _build_block_attn(self, atom_config, attn):
         return DSparkGQABlockAttention(
