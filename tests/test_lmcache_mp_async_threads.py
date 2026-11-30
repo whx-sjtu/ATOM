@@ -571,6 +571,22 @@ def test_worker_stays_inline_when_the_adapter_would_record_its_own_event(monkeyp
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
+def test_an_inline_worker_reuses_its_producer_fences(monkeypatch):
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    _FakeEvent.created = 0
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    assert worker._transfer is None and worker._fences is not None
+    slots = len(worker._fences._events)
+    fences = [worker._producer_fence() for _ in range(slots + 1)]
+    assert _FakeEvent.created == slots
+    assert fences[slots] is fences[0]
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
 def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
     adapter = _RecordingAdapter()
     worker = _fenced_worker(adapter, threaded=True)

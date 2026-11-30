@@ -452,16 +452,22 @@ class LMCacheMPConnector(KVConnectorBase):
 
     def _start_transfer_thread(self, rank: int) -> None:
         off_step = self._transfers_off_step
+        own_events = _records_its_own_events(self._adapter)
+        if not own_events:
+            # Reused fences inline too: a fresh interprocess event per transfer
+            # costs the forward thread its creation and, once the transfer's
+            # future lets go of it, a destruction that waits for the device
+            # (milliseconds, on the step after a prefill that saved a chunk).
+            self._fences = _ProducerFences()
         if not off_step and not envs.OFFLOAD_MP_TRANSFER_THREAD:
             return
-        if _records_its_own_events(self._adapter):
+        if own_events:
             logger.warning(
                 "LMCache MP adapter %s records producer events at submission; "
                 "transfers stay on the forward thread",
                 type(self._adapter).__name__,
             )
             return
-        self._fences = _ProducerFences()
         self._transfer = _TransferThread(
             f"mp-transfer-{rank}", poll=self._poll_round if off_step else None
         )
