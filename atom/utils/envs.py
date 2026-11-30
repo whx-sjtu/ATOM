@@ -1698,6 +1698,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS", "4096")
     ),
+    # On those steps the shared experts' partial is reduce-scattered on SDMA
+    # copy engines (AITER SdmaReduceScatter, BF16 wire, fp32 sum) while the
+    # MegaMoeTP launch runs, instead of NCCL after it. Changes the summation
+    # order of that reduce-scatter. On by default; 0 keeps NCCL.
+    "ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA": lambda: (
+        os.getenv("ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA", "1") == "1"
+    ),
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS": lambda: int(
         os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", "4097")
     ),
