@@ -2372,6 +2372,10 @@ class Config:
     # with the rent-or-buy rule in prefill_delayer.py.
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    # How many requests the scheduler runs at once, when that is below
+    # `max_num_seqs` (which then only sizes buffers and graphs); None = the same.
+    # Set by `_floor_block_drafter_seqs`, not a CLI flag.
+    scheduler_max_num_seqs: int | None = None
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
@@ -3226,6 +3230,7 @@ class Config:
                     f"got {num_spec}."
                 )
         self._even_decode_requests()
+        self._floor_block_drafter_seqs()
 
         # DeepSeek V4: paper §3.6.1 mandates classical KV cache block_size =
         # a multiple of lcm(m, m'). For V4-Pro / V4-Flash lcm(4, 128) = 128;
@@ -3635,6 +3640,26 @@ class Config:
             )
             self.enable_tbo = False
             self.enable_tbo_decode = False
+
+    def _floor_block_drafter_seqs(self) -> None:
+        """A DSpark block drafter first-compiles at two requests
+        (`ModelRunner.warmup_model`: torch.compile cannot mark a size-1 batch
+        dim dynamic), so every per-request buffer and graph must hold two.
+        At --max-num-seqs 1 they are sized for two and the scheduler still
+        runs one request at a time (`scheduler_max_num_seqs`)."""
+        spec = self.speculative_config
+        if spec is None or not getattr(spec, "use_dspark", lambda: False)():
+            return
+        if self.max_num_seqs >= 2:
+            return
+        logger.info(
+            "DSpark: max_num_seqs %d -> buffers and graphs for 2 requests (the "
+            "drafter warms up at two); the scheduler runs at most %d.",
+            self.max_num_seqs,
+            self.max_num_seqs,
+        )
+        self.scheduler_max_num_seqs = self.max_num_seqs
+        self.max_num_seqs = 2
 
     def _even_decode_requests(self) -> None:
         """Under decode TBO a decode splits into two halves of as many

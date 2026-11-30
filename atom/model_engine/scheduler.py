@@ -702,7 +702,11 @@ class Scheduler:
         # backend without `supports_token_graph` records none, and its decoding
         # rank has no bucket to yield its decode to.
         self.prefill_token_graphs = prefill_token_graphs
-        self.max_num_seqs = config.max_num_seqs
+        # Below the buffer capacity when a block drafter floors it at two
+        # (`Config._floor_block_drafter_seqs`).
+        self.max_num_seqs = (
+            getattr(config, "scheduler_max_num_seqs", None) or config.max_num_seqs
+        )
         self.max_num_batched_tokens = config.max_num_batched_tokens
         # DP prefill cost balancing, on whenever DP attention runs more than
         # one rank: every rank estimates the cost of its chunk at the whole
@@ -6200,7 +6204,11 @@ class PrefillScheduler:
     pd_admission: PdAdmissionController | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):
-        self.max_num_seqs = config.max_num_seqs
+        # Below the buffer capacity when a block drafter floors it at two
+        # (`Config._floor_block_drafter_seqs`).
+        self.max_num_seqs = (
+            getattr(config, "scheduler_max_num_seqs", None) or config.max_num_seqs
+        )
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.block_manager = None  # blocks managed by decode process
         pc = getattr(config, "parallel_config", None)
