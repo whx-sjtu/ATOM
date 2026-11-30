@@ -96,18 +96,47 @@ def test_gate_refuses(ready, monkeypatch, case):
     assert mega.get(_experts(), rows) is None
 
 
-def test_refused_layer_is_not_asked_again(monkeypatch, ready):
+def test_a_refused_layer_raises_with_the_switch_on(monkeypatch, ready):
+    """The switch asks for MegaMoE: a refusal fails the step (the warmup's)
+    instead of silently measuring the native path."""
     monkeypatch.setattr(mega, "_RUNTIME", {})
-    asked = []
+    monkeypatch.setattr(mega, "unsupported_layer", lambda experts: "no")
+    with pytest.raises(RuntimeError, match="ATOM_KIMI_K3_MEGA_MOE_PREFILL=1: no"):
+        mega.get(_experts(), _rows(64))
 
-    def unsupported(experts):
-        asked.append(1)
-        return "no"
 
-    monkeypatch.setattr(mega, "unsupported_layer", unsupported)
-    assert mega.get(_experts(), _rows(64)) is None
-    assert mega.get(_experts(), _rows(64)) is None
-    assert asked == [1]
+def _k3_tp8_experts(w2_scale_cols=16):
+    """Kimi-K3.1's FusedMoE at TP8 as Mxfp4MoEMethod.process_weights leaves it
+    (meta tensors of the real shapes): 896 experts, latent 3584, inter 384,
+    shuffled weights, shuffle_scale'd scales (w2's 12 scale columns padded to 16)."""
+    n, h, i = 896, 3584, 384
+
+    def t(*shape, shuffled=False):
+        x = torch.empty(*shape, dtype=torch.uint8, device="meta")
+        if shuffled:
+            x.is_shuffled = True
+        return x
+
+    return SimpleNamespace(
+        hidden_size=h,
+        intermediate_size_per_partition=i,
+        local_num_experts=n,
+        w13_weight=t(n, 2 * i, h // 2, shuffled=True),
+        w2_weight=t(n, h, i // 2, shuffled=True),
+        w13_weight_scale=t(n * 2 * i, h // 32),
+        w2_weight_scale=t(n * h, w2_scale_cols),
+    )
+
+
+def test_k3_tp8_weight_layout_is_accepted():
+    """MEGAMOE-SB (g34, 11-30) refused this layer: the check wanted the raw
+    [E*H, 12] w2 scale, ATOM holds shuffle_scale's [E*H, 16] (the layout the
+    micro-benchmark fed MegaMoeTP through fp4_utils.e8m0_shuffle)."""
+    assert mega.shuffled_scale_shape(896 * 3584, 12) == (896 * 3584, 16)
+    assert mega.shuffled_scale_shape(896 * 768, 112) == (896 * 768, 112)
+    assert mega.weight_layout_mismatch(_k3_tp8_experts()) is None
+    why = mega.weight_layout_mismatch(_k3_tp8_experts(w2_scale_cols=12))
+    assert why is not None and why.startswith("w2_weight_scale")
 
 
 def test_routed_rows_routes_on_own_rows_and_launches_once(monkeypatch, ready):
