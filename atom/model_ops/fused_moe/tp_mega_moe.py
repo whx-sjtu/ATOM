@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: MIT
+"""AITER's MegaMoeTP (ag_rs) on Kimi-K3's row-sharded eager prefill steps (TP).
+
+With ATOM_KIMI_K3_MEGA_MOE_PREFILL=1, an eager row-sharded step of at least
+ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS rows runs the routed latent experts as
+one MegaMoeTP launch per layer on this rank's rows: the router and the latent
+down projection run on this rank's rows only (no gather of them), the top-k on
+those rows, and the kernel gathers the MXFP4 rows, runs both GEMMs, combines in
+BF16 and reduce-scatters the BF16 latent back to this rank's rows. That replaces
+the front gather, the replicated fused_moe and the routed reduce-scatter.
+
+Precision (SemiAnalysis week-1 policy): comm_dtype "bf16" keeps the combine and
+the reduce-scatter in BF16; the dispatch rows are MXFP4 (MX dispatch
+quantization is allowed), the activations A4W4 as fused_moe's.
+
+One runtime (its symmetric memory, SDMA queues and compiled kernels) is shared
+by every MoE layer and built on the first step that takes it; every TP rank runs
+the same eager steps, so the build (a collective) is reached together. The
+kernel is persistent and needs the whole GPU: no side-stream work may overlap
+it, so ATOM_KIMI_K3_ROW_SHARD_SIDE_RS is not used on the steps it takes.
+"""
+
+from __future__ import annotations
+
+import logging
+from functools import lru_cache
+
+import torch
+
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
+
+# AITER's largest big-M tier, in local tokens.
+MAX_LOCAL_TOKENS = 8192
+# launches between two host reads of the sticky timeout bits (one sync each)
+CHECK_EVERY = 64
+
+
+@lru_cache(maxsize=1)
+def _log_enabled(tokens: int, local: int):
+    logger.info(
+        "Kimi-K3 MegaMoE prefill: MegaMoeTP (ag_rs, bf16 comm) takes eager "
+        "row-sharded steps from %d rows (first: %d local rows)",
+        envs.ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS,
+        local,
+    )
+
+
+@lru_cache(maxsize=1)
+def _log_side_rs_ignored():
+    logger.warning(
+        "Kimi-K3 MegaMoE prefill: ATOM_KIMI_K3_ROW_SHARD_SIDE_RS is not used on "
+        "the steps MegaMoE takes (its kernel needs the whole GPU)"
+    )
+
+
+@lru_cache(maxsize=4)
+def _log_refused(reason: str):
+    logger.warning("Kimi-K3 MegaMoE prefill stays off: %s", reason)
+
+
+def unsupported_layer(experts) -> str | None:
+    """Why MegaMoeTP cannot run this FusedMoE layer's routed experts, or None."""
+    from aiter import ActivationType, QuantType, dtypes
+
+    from atom.model_ops.moe import Mxfp4MoEMethod
+
+    method = experts.quant_method
+    if (
+        type(method) is not Mxfp4MoEMethod
+        or method.quant_type != QuantType.per_1x32
+        or method.quant_dtype != dtypes.fp4x2
+        or method.is_guinterleave
+        or method.use_triton
+        or method.fused_experts is not None
+        or method.hidden_pad != 0
+        or method.intermediate_pad != 0
+    ):
+        return "needs MXFP4 FlyDSL experts without Triton MoE, GU interleave or padding"
+    layout = experts.expert_layout
+    if (
+        experts.reduce_results
+        or layout.uses_dispatch_remap
+        or layout.shared_is_routed
+        or experts.num_fused_shared_experts
+    ):
+        return "needs unreduced experts without remapping or fused shared experts"
+    if (
+        experts.activation != ActivationType.Situv2
+        or experts.apply_router_weight_on_input
+        or experts.w13_bias is not None
+        or experts.w2_bias is not None
+    ):
+        return "needs SiTUv2 experts without biases"
+    hidden = experts.hidden_size
+    inter = experts.intermediate_size_per_partition
+    n = experts.local_num_experts
+    for name, shape in (
+        ("w13_weight", (n, 2 * inter, hidden // 2)),
+        ("w2_weight", (n, hidden, inter // 2)),
+        ("w13_weight_scale", (n * 2 * inter, hidden // 32)),
+        ("w2_weight_scale", (n * hidden, inter // 32)),
+    ):
+        value = getattr(experts, name)
+        if (
+            tuple(value.shape) != shape
+            or value.element_size() != 1
+            or (name.endswith("weight") and not getattr(value, "is_shuffled", False))
+        ):
+            return f"{name} has an incompatible layout"
+    return None
+
+
+def _weights(experts):
+    return {
+        "w1": experts.w13_weight,
+        "w1_scale": experts.w13_weight_scale,
+        "w2": experts.w2_weight,
+        "w2_scale": experts.w2_weight_scale,
+    }
+
+
+class TPMegaMoE:
+    """The shared runtime and the per-layer launch."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.launches = 0
+
+    @staticmethod
+    def build(experts, tp_group, max_local_tokens: int) -> TPMegaMoE:
+        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP, MegaMoeTPConfig
+        from aiter.ops.flydsl.moe_common import (
+            DEFAULT_SITUV2_BETA,
+            DEFAULT_SITUV2_LINEAR_BETA,
+        )
+
+        runtime = MegaMoeTP(
+            MegaMoeTPConfig(
+                rank=tp_group.rank_in_group,
+                world_size=tp_group.world_size,
+                model_dim=experts.hidden_size,
+                inter_dim=experts.intermediate_size_per_partition,
+                experts=experts.local_num_experts,
+                topk=experts.top_k,
+                max_local_tokens=max_local_tokens,
+                activation=experts.activation,
+                # fused_moe's SiTUv2 constants (ATOM passes none to it either)
+                beta=DEFAULT_SITUV2_BETA,
+                linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
+                comm_mode="ag_rs",
+                comm_dtype="bf16",
+                ar_gather="bf16",
+                act_dtype="fp4",
+            ),
+            **_weights(experts),
+            group=tp_group.cpu_group,
+            device=experts.w13_weight.device,
+        )
+        # Compiles every big-M kernel a step up to max_local_tokens launches and
+        # runs each once, so no step compiles while serving.
+        runtime.prepare([])
+        return TPMegaMoE(runtime)
+
+    def takes_local(self, local_rows: int) -> bool:
+        """Only the big-M kernel: the small engine's batches would compile on
+        first use and their configs are not tuned for this shape."""
+        return self.runtime.launch_config(local_rows) is None
+
+    def check(self):
+        """Raise if an earlier launch's wait timed out (host sync: eager only)."""
+        bits = self.runtime.poll_errors()
+        if bits:
+            raise RuntimeError(
+                f"Kimi-K3 MegaMoE prefill: a MegaMoeTP wait timed out (error bits "
+                f"{bits:#x}); the output of a recent step is invalid"
+            )
+
+    def routed_rows(self, experts, latent_rows, logits_rows) -> torch.Tensor:
+        """This rank's rows of the TP-reduced routed latent [rows, hidden]."""
+        from atom.model_ops.moe import _select_logical
+
+        layout = experts.expert_layout
+        weights, ids = _select_logical(
+            experts, latent_rows, logits_rows, layout.num_routed, 0
+        )
+        weights, ids = experts.quant_method.place_experts(experts, weights, ids)
+        if self.launches % CHECK_EVERY == 0:
+            self.check()
+        self.runtime.set_weights(**_weights(experts))
+        out = latent_rows.new_empty(latent_rows.shape)
+        self.runtime.forward(
+            latent_rows.contiguous(),
+            weights.to(torch.float32),
+            ids.to(torch.int32),
+            out=out,
+        )
+        self.launches += 1
+        return out
+
+
+_RUNTIME: dict = {}
+
+
+def get(experts, rows) -> TPMegaMoE | None:
+    """The shared runtime if MegaMoE takes this eager row-sharded step, else None.
+
+    `rows` is the step's SequenceParallel; the gate depends only on the step's
+    row count and the configuration, so every TP rank decides alike.
+    """
+    if not envs.ATOM_KIMI_K3_MEGA_MOE_PREFILL:
+        return None
+    if rows.num_tokens < envs.ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS:
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from atom.utils.forward_context import get_forward_context
+
+    if get_forward_context().in_hipgraph:
+        return None
+    key = experts.w13_weight.device
+    mega = _RUNTIME.get(key)
+    if mega is None:
+        if key in _RUNTIME:  # refused before
+            return None
+        reason = unsupported_layer(experts)
+        if reason is None:
+            from aiter.ops.flydsl.mega_moe_tp import mega_moe_tp_supported
+
+            if not mega_moe_tp_supported():
+                reason = "MegaMoeTP needs gfx950"
+        if reason is not None:
+            _log_refused(reason)
+            _RUNTIME[key] = None
+            return None
+        from aiter.dist.parallel_state import get_tp_group
+
+        from atom.config import get_current_atom_config
+
+        tp = get_tp_group()
+        mbt = get_current_atom_config().max_num_batched_tokens
+        local = min(-(-mbt // tp.world_size), MAX_LOCAL_TOKENS)
+        mega = _RUNTIME[key] = TPMegaMoE.build(experts, tp, local)
+    if not mega.takes_local(rows.chunk):
+        return None
+    if rows.side_rs:
+        _log_side_rs_ignored()
+    _log_enabled(rows.num_tokens, rows.chunk)
+    return mega
+
+
+def close_all():
+    """Collective over the TP group: free the runtimes' IPC memory and queues."""
+    for mega in _RUNTIME.values():
+        if mega is not None:
+            mega.runtime.close()
+    _RUNTIME.clear()

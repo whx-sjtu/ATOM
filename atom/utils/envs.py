@@ -1685,6 +1685,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS": lambda: (
         os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "0") == "1"
     ),
+    # Eager row-sharded steps of at least ..._MEGA_MOE_PREFILL_MIN_TOKENS rows
+    # run the routed latent experts as one AITER MegaMoeTP (ag_rs, bf16 comm)
+    # launch per layer on each rank's rows: no gather of the router / latent
+    # rows, no replicated fused_moe, no routed reduce-scatter
+    # (atom/model_ops/fused_moe/tp_mega_moe.py). Changes the MXFP4 rounding
+    # points of the routed experts. Its kernel needs the whole GPU: ..._SIDE_RS
+    # is not used on the steps it takes. Off by default.
+    "ATOM_KIMI_K3_MEGA_MOE_PREFILL": lambda: (
+        os.getenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL", "0") == "1"
+    ),
+    "ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS", "4096")
+    ),
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS": lambda: int(
         os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", "4097")
     ),
