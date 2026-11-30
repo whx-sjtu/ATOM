@@ -130,7 +130,11 @@ def stub_block_parts(monkeypatch):
     monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_PYNCCL_RS_MIB", "0")
     monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_GROUP_RS", "0")
     # INT6 turns these three on by default; the tests below that need them set 1.
-    for name in ("ATOM_KIMI_K3_ROW_SHARD_RESIDUAL", "ATOM_KIMI_K3_O_PROJ_PADDED_OUT", "ATOM_KIMI_K3_ROW_TAIL_OWNED_MIX"):
+    for name in (
+        "ATOM_KIMI_K3_ROW_SHARD_RESIDUAL",
+        "ATOM_KIMI_K3_O_PROJ_PADDED_OUT",
+        "ATOM_KIMI_K3_ROW_TAIL_OWNED_MIX",
+    ):
         monkeypatch.setenv(name, "0")
     empty_like = torch.empty_like
 
@@ -2285,7 +2289,14 @@ def test_side_on_wraps_each_stream_once(monkeypatch):
 
 class _FakeMega:
     """MegaMoeTP's contract on CPU ranks: this rank's rows of the TP-reduced
-    routed latent, the experts run on every rank's gathered rows."""
+    routed latent, the experts run on every rank's gathered rows. sdma: also
+    the SDMA reduce-scatter of the shared partial (its send buffer, start,
+    finish -> this rank's rows of the sum)."""
+
+    def __init__(self, sdma=False):
+        self.shared_rs = object() if sdma else None
+        self._send = None
+        self._started = None
 
     def routed_rows(self, experts, latent_rows, logits_rows):
         _events.log.append(("mega", latent_rows.shape[0]))
@@ -2293,6 +2304,20 @@ class _FakeMega:
         latent = group.all_gather(latent_rows.contiguous())
         logits = group.all_gather(logits_rows.contiguous())
         return group.reduce_scatter_tensor(experts(latent, logits))
+
+    def shared_send_rows(self, rows):
+        c = -(-rows // WORLD)
+        self._send = torch.zeros(WORLD * c, HIDDEN, dtype=torch.bfloat16)
+        return self._send
+
+    def start_shared(self, rows):
+        _events.log.append(("sdma_start", rows))
+        self._started = rows
+
+    def finish_shared(self):
+        _events.log.append(("sdma_finish", self._started))
+        group = sequence_parallel.get_tp_group()
+        return group.reduce_scatter_tensor(self._send)
 
 
 def _install_mega(monkeypatch, module):
@@ -2331,7 +2356,7 @@ def test_mega_prefill_runs_the_routed_experts_on_own_rows(
 
     replicated = logged(forward)
     fake = _FakeMega()
-    module = SimpleNamespace(get=lambda experts, rows: fake)
+    module = SimpleNamespace(get=lambda experts, rows, cols: fake)
     _install_mega(monkeypatch, module)
     monkeypatch.setenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL", "1")
     mega = logged(forward)
@@ -2346,6 +2371,47 @@ def test_mega_prefill_runs_the_routed_experts_on_own_rows(
         assert not got[1].any() and not got[2].any()
 
 
+@pytest.mark.parametrize("tokens", [13, 1027])
+def test_mega_prefill_sdma_shared_sums_as_the_row_tail(logged, monkeypatch, tokens):
+    """With the runtime's SDMA reduce-scatter the shared experts run before the
+    routed launch, into its send buffer (all rows), the puts start before the
+    launch and finish after it; the layer sums as the replicated row tail."""
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4")
+    layers = _layers(BLOCK)
+    _merge_front(monkeypatch, [layer.block_sparse_moe for layer in layers])
+    inputs = _inputs(tokens)
+
+    def forward(rank):
+        return layers[rank](None, *(x.clone() for x in inputs))
+
+    replicated = logged(forward)
+    _install_mega(
+        monkeypatch,
+        SimpleNamespace(get=lambda experts, rows, cols: _FakeMega(sdma=True)),
+    )
+    monkeypatch.setenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL", "1")
+    for (want, _), (got, log) in zip(replicated, logged(forward)):
+        names = [name for name, _ in log]
+        i_shared = names.index("shared_experts")
+        assert log[i_shared] == ("shared_experts", tokens)
+        assert (
+            i_shared
+            < names.index("sdma_start")
+            < names.index("mega")
+            < names.index("sdma_finish")
+        )
+        assert ("sdma_start", tokens) in log
+        torch.testing.assert_close(got[0], want[0])
+        assert not got[1].any() and not got[2].any()
+
+
+def test_mega_prefill_shared_sdma_is_on_unless_0(monkeypatch):
+    monkeypatch.delenv("ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA", raising=False)
+    assert kimi.envs.ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA is True
+    monkeypatch.setenv("ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA", "0")
+    assert kimi.envs.ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA is False
+
+
 def test_mega_prefill_needs_the_merged_front(logged, monkeypatch):
     """Without a merged front weight the row tail keeps its own path even with
     the switch on (the gate is never asked)."""
@@ -2358,7 +2424,7 @@ def test_mega_prefill_needs_the_merged_front(logged, monkeypatch):
 
     base = logged(forward)
 
-    def refuse(experts, rows):
+    def refuse(experts, rows, cols):
         raise AssertionError("asked without a merged front")
 
     module = SimpleNamespace(get=refuse)

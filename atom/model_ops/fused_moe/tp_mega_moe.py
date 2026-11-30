@@ -141,12 +141,18 @@ def _weights(experts):
 class TPMegaMoE:
     """The shared runtime and the per-layer launch."""
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, shared_rs=None):
         self.runtime = runtime
+        # AITER's SdmaReduceScatter for the shared-expert partial, or None (NCCL)
+        self.shared_rs = shared_rs
         self.launches = 0
 
     @staticmethod
-    def build(experts, tp_group, max_local_tokens: int) -> TPMegaMoE:
+    def build(
+        experts, tp_group, max_local_tokens: int, shared_cols: int = 0
+    ) -> TPMegaMoE:
+        """shared_cols > 0: also an SDMA reduce-scatter of [rows, shared_cols]
+        partials (the shared experts'), up to max_local_tokens * tp rows."""
         from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP, MegaMoeTPConfig
         from aiter.ops.flydsl.moe_common import (
             DEFAULT_SITUV2_BETA,
@@ -178,7 +184,38 @@ class TPMegaMoE:
         # Compiles every big-M kernel a step up to max_local_tokens launches and
         # runs each once, so no step compiles while serving.
         runtime.prepare([])
-        return TPMegaMoE(runtime)
+        shared_rs = None
+        if shared_cols:
+            from aiter.ops.flydsl.kernels.mega_moe_tp.sdma_rs import SdmaReduceScatter
+
+            shared_rs = SdmaReduceScatter(
+                max_rows=max_local_tokens * tp_group.world_size,
+                cols=shared_cols,
+                group=tp_group.cpu_group,
+                device=experts.w13_weight.device,
+            )
+        return TPMegaMoE(runtime, shared_rs)
+
+    def shared_send_rows(self, rows: int) -> torch.Tensor:
+        """Where the shared experts' partial of a `rows`-row step goes (its first
+        `rows` rows): the SDMA reduce-scatter's send buffer."""
+        return self.shared_rs.send_rows(rows)
+
+    def start_shared(self, rows: int) -> None:
+        """Post the shared partial's rows to every peer (SDMA engines, no CU):
+        they move while the MegaMoeTP launch runs."""
+        self.shared_rs.start(rows)
+
+    def finish_shared(self) -> torch.Tensor:
+        """This rank's rows of the reduced shared partial (BF16, fp32 sum). The
+        sticky wait bit of earlier calls is read (a host sync) every
+        CHECK_EVERY calls, with the MegaMoeTP launches' check."""
+        if self.launches % CHECK_EVERY == 1 and self.shared_rs.poll_errors():
+            raise RuntimeError(
+                "Kimi-K3 MegaMoE prefill: an SDMA reduce-scatter wait timed out; "
+                "the output of a recent step is invalid"
+            )
+        return self.shared_rs.finish()
 
     def takes_local(self, local_rows: int) -> bool:
         """Only the big-M kernel: the small engine's batches would compile on
@@ -220,8 +257,12 @@ class TPMegaMoE:
 _RUNTIME: dict = {}
 
 
-def get(experts, rows) -> TPMegaMoE | None:
+def get(experts, rows, shared_cols: int = 0) -> TPMegaMoE | None:
     """The shared runtime if MegaMoE takes this eager row-sharded step, else None.
+
+    shared_cols: the shared experts' output width; with
+    ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA (on) the runtime then also reduce-scatters
+    their partial on SDMA engines beside the MegaMoeTP launch.
 
     `rows` is the step's SequenceParallel; the gate depends only on the step's
     row count and the configuration, so every TP rank decides alike.
@@ -257,7 +298,8 @@ def get(experts, rows) -> TPMegaMoE | None:
         tp = get_tp_group()
         mbt = get_current_atom_config().max_num_batched_tokens
         local = min(-(-mbt // tp.world_size), MAX_LOCAL_TOKENS)
-        mega = _RUNTIME[key] = TPMegaMoE.build(experts, tp, local)
+        sdma = shared_cols if envs.ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA else 0
+        mega = _RUNTIME[key] = TPMegaMoE.build(experts, tp, local, sdma)
     if not mega.takes_local(rows.chunk):
         return None
     if rows.side_rs:
@@ -270,5 +312,7 @@ def close_all():
     """Collective over the TP group: free the runtimes' IPC memory and queues."""
     for mega in _RUNTIME.values():
         if mega is not None:
+            if mega.shared_rs is not None:
+                mega.shared_rs.close()
             mega.runtime.close()
     _RUNTIME.clear()

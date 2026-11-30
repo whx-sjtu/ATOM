@@ -1026,7 +1026,7 @@ class KimiSparseMoeBlock(nn.Module):
         ):
             from atom.model_ops.fused_moe import tp_mega_moe
 
-            mega = tp_mega_moe.get(self.experts, rows)
+            mega = tp_mega_moe.get(self.experts, rows, self.hidden_dim)
         if mega is not None:
             output = self._mega_row_sharded_sum(mega, hidden_states, rows, hidden_rows)
         else:
@@ -1097,15 +1097,28 @@ class KimiSparseMoeBlock(nn.Module):
         router and latent down projection on this rank's rows only (the merged
         front weight's last rows, as `_row_sharded_front`), the top-k on them,
         one MegaMoeTP launch (gather, experts, BF16 combine and reduce-scatter
-        inside), then the shared partial reduce-scattered alone."""
+        inside), then the shared partial reduce-scattered alone -- with the
+        runtime's SDMA reduce-scatter (ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA) the
+        shared experts run first, straight into its send buffer, and their
+        rows move on the copy engines during the MegaMoeTP launch."""
         if hidden_rows is None:
             hidden_rows = rows.shard(hidden_states)
+        sdma = mega.shared_rs is not None
+        if sdma:
+            tokens = hidden_states.shape[0]
+            send = mega.shared_send_rows(tokens)[:tokens]
+            shared = self.shared_experts
+            shared.act_and_down_proj(shared.gate_up_proj(hidden_states), out=send)
+            mega.start_shared(tokens)
         sizes = [self.num_experts, self.moe_hidden_size]
         merged = self.front_proj.merged_weight
         front = tgemm.mm(hidden_rows, merged[-sum(sizes) :], otype=dtypes.bf16)
         logits_rows, latent_rows = front.split(sizes, dim=-1)
         routed_rows = mega.routed_rows(self.experts, latent_rows, logits_rows)
-        shared_rows = rows.scatter(self._row_sharded_shared(hidden_states, rows))
+        if sdma:
+            shared_rows = mega.finish_shared()
+        else:
+            shared_rows = rows.scatter(self._row_sharded_shared(hidden_states, rows))
         return self._apply_routed_norm_and_up_proj(routed_rows) + shared_rows
 
     def _row_sharded_shared(self, hidden_states: torch.Tensor, rows) -> torch.Tensor:
