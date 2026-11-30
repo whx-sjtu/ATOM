@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""A transfer's key tokens from the worker copy's cached tuple (`key_tokens`,
+`HeldTokens.prefix`) are the ones the whole-prefix list gave (`token_list`):
+equal LMCache keys and byte-identical encoded keys, for growing prefixes,
+re-asked shorter prefixes, reused request ids and threads asking together."""
+
+import random
+import threading
+from array import array
+from types import SimpleNamespace
+
+import pytest
+
+from atom.kv_transfer.offload.mp.token_shipping import (
+    HeldTokens,
+    ShippedTokens,
+    TokenShipper,
+    WorkerTokens,
+    key_tokens,
+    token_list,
+)
+
+
+def _ship(shipper, workers, seq, ends):
+    """Ship `seq` to each worker at every end; yield the resolved requests."""
+    for end in ends:
+        shipped = shipper.ship(seq, end)
+        out = []
+        for w in workers:
+            req = SimpleNamespace(req_id=seq.id, token_ids=shipped)
+            w.resolve(SimpleNamespace(requests=[req], token_drops=()))
+            out.append(req)
+        yield end, out
+
+
+def _seq(n, seed=0, sid=1):
+    rng = random.Random(seed)
+    return SimpleNamespace(id=sid, token_ids=[rng.randrange(163840) for _ in range(n)])
+
+
+def test_key_tokens_equal_the_whole_prefix_list_as_the_prefix_grows():
+    seq = _seq(70_000)
+    shipper, worker = TokenShipper(), WorkerTokens()
+    ends = [1024, 1024, 4096, 9000, 9000, 32768, 70_000]
+    for end, (req,) in _ship(shipper, [worker], seq, ends):
+        got = key_tokens(req.token_ids)
+        assert isinstance(got, tuple)
+        assert got == tuple(token_list(req.token_ids)) == tuple(seq.token_ids[:end])
+
+
+def test_a_shorter_prefix_asked_after_a_longer_one():
+    copy = HeldTokens()
+    copy.tokens.extend(array("i", range(5000)))
+    assert copy.prefix(5000) == tuple(range(5000))
+    assert copy.prefix(1234) == tuple(range(1234))
+    assert copy.prefix(5000) is copy.prefix(5000)  # cached, not rebuilt
+
+
+def test_a_reused_request_id_starts_a_new_copy():
+    shipper, worker = TokenShipper(), WorkerTokens()
+    a, b = _seq(3000, seed=1, sid=7), _seq(2000, seed=2, sid=7)
+    list(_ship(shipper, [worker], a, [3000]))
+    ((_, (req,)),) = list(_ship(shipper, [worker], b, [2000]))
+    assert key_tokens(req.token_ids) == tuple(b.token_ids[:2000])
+
+
+def test_plain_lists_pass_through():
+    assert key_tokens([1, 2, 3]) == [1, 2, 3]
+    shipped = ShippedTokens(0, 3, array("i", [1, 2, 3]))
+    assert token_list(shipped.tokens) == [1, 2, 3]
+
+
+def test_threads_asking_together_get_the_same_prefix():
+    copy = HeldTokens()
+    copy.tokens.extend(array("i", range(200_000)))
+    ends = [random.Random(i).randrange(1, 200_000) for i in range(64)]
+    got = {}
+
+    def ask(e):
+        got[e] = copy.prefix(e)
+
+    ts = [threading.Thread(target=ask, args=(e,)) for e in ends]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    for e in ends:
+        assert got[e] == tuple(range(e))
+
+
+def test_lmcache_keys_and_encoded_bytes_are_identical():
+    custom_types = pytest.importorskip("lmcache.v1.multiprocess.custom_types")
+    key_cls = custom_types.IPCCacheServerKey
+    enc = custom_types.get_customized_encoder(key_cls)
+    seq = _seq(40_000, seed=3)
+    shipper, worker = TokenShipper(), WorkerTokens()
+    for end, (req,) in _ship(shipper, [worker], seq, [1024, 8192, 8192, 40_000]):
+
+        def key(tokens, end=end):  # as AtomMPWorkerAdapter._create_key builds it
+            return key_cls(
+                model_name="kimi",
+                world_size=8,
+                num_kv_readers=1,
+                worker_id=3,
+                token_ids=tuple(tokens),
+                start=end - 1024,
+                end=end,
+                request_id="r",
+            )
+
+        old, new = key(token_list(req.token_ids)), key(key_tokens(req.token_ids))
+        assert old == new and hash(old) == hash(new)
+        assert enc.encode(old) == enc.encode(new)
+
+
+def _turn(shipper, worker, seq, end):
+    ((_, (req,)),) = list(_ship(shipper, [worker], seq, [end]))
+    return req
+
+
+def _finish(shipper, worker, seq):
+    shipper.drop(seq.id, seq)
+    worker.resolve(SimpleNamespace(requests=[], token_drops=shipper.take_drops()))
+
+
+def test_the_next_turn_starts_from_the_last_turns_tuple():
+    shipper, worker = TokenShipper(), WorkerTokens()
+    first = _seq(9000, seed=4, sid=1)
+    req = _turn(shipper, worker, first, 8192)
+    t1 = key_tokens(req.token_ids)
+    _finish(shipper, worker, first)
+    # next turn: the last prompt plus more tokens, a new request id
+    nxt = SimpleNamespace(
+        id=2, token_ids=first.token_ids + _seq(3000, seed=5).token_ids
+    )
+    req2 = _turn(shipper, worker, nxt, 11264)
+    t2 = key_tokens(req2.token_ids)
+    assert t2 == tuple(nxt.token_ids[:11264])
+    assert t2[:8192] == t1
+    assert worker._held[2]._prefix is t2
+
+
+def test_a_seed_that_is_not_a_prefix_is_not_used():
+    shipper, worker = TokenShipper(), WorkerTokens()
+    a = _seq(5000, seed=6, sid=1)
+    key_tokens(_turn(shipper, worker, a, 4096).token_ids)
+    _finish(shipper, worker, a)
+    b = SimpleNamespace(id=2, token_ids=list(a.token_ids))
+    b.token_ids[100] ^= 1  # differs inside the seed's range
+    req = _turn(shipper, worker, b, 4096)
+    assert key_tokens(req.token_ids) == tuple(b.token_ids[:4096])
+
+
+def test_a_seed_longer_than_the_transfer_is_not_used():
+    shipper, worker = TokenShipper(), WorkerTokens()
+    a = _seq(9000, seed=7, sid=1)
+    key_tokens(_turn(shipper, worker, a, 8192).token_ids)
+    b = SimpleNamespace(
+        id=2, token_ids=a.token_ids[:5000]
+    )  # a subagent on a shorter prefix
+    req = _turn(shipper, worker, b, 4096)
+    assert key_tokens(req.token_ids) == tuple(a.token_ids[:4096])
+
+
+def test_recent_copies_are_bounded():
+    shipper, worker = TokenShipper(), WorkerTokens()
+    for i in range(WorkerTokens.RECENT + 5):
+        s = _seq(1100, seed=10 + i, sid=100 + i)
+        key_tokens(_turn(shipper, worker, s, 1024).token_ids)
+        _finish(shipper, worker, s)
+    assert len(worker._recent) == WorkerTokens.RECENT
+    assert not worker._held
