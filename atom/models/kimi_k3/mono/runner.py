@@ -73,6 +73,7 @@ from atom.mono.runtime.debug import (
 )
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
+from atom.mono.runtime.timeline import LayerTimeline
 from atom.mono.runtime.uncached import uncached_bytes
 from atom.mono.runtime.widths import WidthBuilds
 from atom.utils import envs
@@ -248,6 +249,9 @@ class K3MonoDecodeRunner:
     k1_tail = MappingProxyType({})  # KdaPreBuild field -> on (``K1_KDA_TAIL_ENVS``)
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
+    timelines = MappingProxyType(
+        {}
+    )  # "k1" / "k2" -> LayerTimeline (ATOM_MONO_TIMELINE)
 
     def __init__(self, model, drafter=None, metadata_builder=None) -> None:
         group = get_tp_group().cpu_group
@@ -310,6 +314,20 @@ class K3MonoDecodeRunner:
         )
         first = next(p for p in self.plans if p.mono)
         self.device = first.kda.w_in.device
+        # ATOM_MONO_TIMELINE=<prefix> (debug, --enforce-eager): K1 / K2 built
+        # with their phase stamps, saved per layer as ``timeline`` describes
+        tl_prefix = envs.ATOM_MONO_TIMELINE
+        n_layers = 1 + max(p.layer_id for p in self.plans)
+        self.timelines = (
+            {
+                name: LayerTimeline(
+                    f"{tl_prefix}_{name}", n_layers, points, self.rank, self.device
+                )
+                for name, points in (("k1", k1.TL_POINTS), ("k2", k2.TL_POINTS))
+            }
+            if tl_prefix
+            else {}
+        )
         self.state_len = self._state_len()
         self.replay_cap = self._replay_cap()
         self._replay_tables = {}  # layer id -> (K1's ReplaySSM table, its pointers)
@@ -504,6 +522,7 @@ class K3MonoDecodeRunner:
                 write_idx=p.kda.write_idx,
                 replay_cap=self.replay_cap,
                 replay_window=window,
+                timeline=bool(self.timelines),
                 **k1.gemv_staging(rows, self.k1_w_ahead),
                 **k1.kda_tail_at(rows, qlen, self.replay_cap, self.k1_tail),
             )
@@ -535,6 +554,7 @@ class K3MonoDecodeRunner:
                 down_peek=self.down_peek,
                 ug_place=self.ug_place,
                 diag=self.debug,
+                timeline=bool(self.timelines),
                 **k2.handoffs_at(rows, self.handoffs),
                 **k2.front_at(rows, self.front),
             )
@@ -589,7 +609,15 @@ class K3MonoDecodeRunner:
                 )
         hidden, _ = self.inner.output_attn_res(prefix, blocks, add, add2)
         self._raise_on_given_up_waits(rows)
+        if self.timelines and not torch.cuda.is_current_stream_capturing():
+            for timeline in self.timelines.values():
+                timeline.step_done(rows)
         return hidden
+
+    def _timeline_ptr(self, kernel: str, layer_id: int) -> int:
+        """Where a timeline build writes this layer's stamps, else 0."""
+        timeline = self.timelines.get(kernel)
+        return timeline.ptr(layer_id) if timeline is not None else 0
 
     def _diag_ptr(self) -> int:
         """Where K2 records a wait it gave up on, or 0 outside a debug build."""
@@ -754,7 +782,7 @@ class K3MonoDecodeRunner:
             "x_dbg": 0 if taps is None else p(taps["x"]),
             "proj_dbg": 0 if taps is None else p(taps["proj"]),
             "scratch": p(self.scratch), "plain": p(self.plain),
-            "layer": plan.layer_id, "tl": 0,
+            "layer": plan.layer_id, "tl": self._timeline_ptr("k1", plan.layer_id),
         })  # fmt: skip
         # the caller's stream: a FlyDSL launcher left to its default submits on
         # the NULL stream outside a graph capture
@@ -819,7 +847,7 @@ class K3MonoDecodeRunner:
             "layer": K2_TAG0 + plan.layer_id,
             # a block-write layer's MLP seam restarts its prefix
             "reset": int(plan.moe.write_idx >= 0),
-            "diag": self._diag_ptr(), "tl": 0,
+            "diag": self._diag_ptr(), "tl": self._timeline_ptr("k2", plan.layer_id),
         })  # fmt: skip
         _run_compiled(build.k2_launchers[key], *args, torch.cuda.current_stream())
         return out
