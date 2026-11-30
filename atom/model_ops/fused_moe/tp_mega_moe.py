@@ -57,7 +57,15 @@ def _log_side_rs_ignored():
 
 @lru_cache(maxsize=4)
 def _log_refused(reason: str):
-    logger.warning("Kimi-K3 MegaMoE prefill stays off: %s", reason)
+    logger.error("Kimi-K3 MegaMoE prefill refused: %s", reason)
+
+
+def shuffled_scale_shape(rows: int, cols: int) -> tuple[int, int]:
+    """The shape aiter's shuffle_scale (the MXFP4 MoE's e8m0 scale shuffle)
+    gives a [rows, cols] scale: rows padded to 256, columns to 8. Kimi-K3's w2
+    scale at TP8 is [896 * 3584, 12] raw, [896 * 3584, 16] shuffled; MegaMoeTP
+    reads that padded layout (it takes fp4_utils.e8m0_shuffle's output)."""
+    return (-(-rows // 256) * 256, -(-cols // 8) * 8)
 
 
 def unsupported_layer(experts) -> str | None:
@@ -93,14 +101,20 @@ def unsupported_layer(experts) -> str | None:
         or experts.w2_bias is not None
     ):
         return "needs SiTUv2 experts without biases"
+    return weight_layout_mismatch(experts)
+
+
+def weight_layout_mismatch(experts) -> str | None:
+    """Which of the layer's MXFP4 weights / scales is not in the layout
+    MegaMoeTP reads (shuffled weights, shuffle_scale'd scales), or None."""
     hidden = experts.hidden_size
     inter = experts.intermediate_size_per_partition
     n = experts.local_num_experts
     for name, shape in (
         ("w13_weight", (n, 2 * inter, hidden // 2)),
         ("w2_weight", (n, hidden, inter // 2)),
-        ("w13_weight_scale", (n * 2 * inter, hidden // 32)),
-        ("w2_weight_scale", (n * hidden, inter // 32)),
+        ("w13_weight_scale", shuffled_scale_shape(n * 2 * inter, hidden // 32)),
+        ("w2_weight_scale", shuffled_scale_shape(n * hidden, inter // 32)),
     ):
         value = getattr(experts, name)
         if (
@@ -108,7 +122,10 @@ def unsupported_layer(experts) -> str | None:
             or value.element_size() != 1
             or (name.endswith("weight") and not getattr(value, "is_shuffled", False))
         ):
-            return f"{name} has an incompatible layout"
+            return (
+                f"{name} has an incompatible layout ({tuple(value.shape)}, "
+                f"{value.element_size()} B, want {shape})"
+            )
     return None
 
 
@@ -222,8 +239,6 @@ def get(experts, rows) -> TPMegaMoE | None:
     key = experts.w13_weight.device
     mega = _RUNTIME.get(key)
     if mega is None:
-        if key in _RUNTIME:  # refused before
-            return None
         reason = unsupported_layer(experts)
         if reason is None:
             from aiter.ops.flydsl.mega_moe_tp import mega_moe_tp_supported
@@ -231,9 +246,10 @@ def get(experts, rows) -> TPMegaMoE | None:
             if not mega_moe_tp_supported():
                 reason = "MegaMoeTP needs gfx950"
         if reason is not None:
+            # The switch asks for MegaMoE: a silent fallback would let an A/B
+            # measure the native path twice. Every TP rank sees the same layer.
             _log_refused(reason)
-            _RUNTIME[key] = None
-            return None
+            raise RuntimeError(f"ATOM_KIMI_K3_MEGA_MOE_PREFILL=1: {reason}")
         from aiter.dist.parallel_state import get_tp_group
 
         from atom.config import get_current_atom_config
