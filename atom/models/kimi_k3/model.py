@@ -1014,7 +1014,47 @@ class KimiSparseMoeBlock(nn.Module):
         overlaps.
         `before_gather` runs just before the gather is queued. `resident`
         skips the gather: the sum lands in this rank's rows of a `[T, H]`
-        tensor whose other rows are never written (see `holds_rows`)."""
+        tensor whose other rows are never written (see `holds_rows`).
+        With ATOM_KIMI_K3_MEGA_MOE_PREFILL an eager step's routed experts run
+        as AITER MegaMoeTP on this rank's rows (`_mega_row_sharded_sum`)."""
+        mega = None
+        if (
+            envs.ATOM_KIMI_K3_MEGA_MOE_PREFILL
+            and self.front_proj is not None
+            and self.front_proj.merged_weight is not None
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from atom.model_ops.fused_moe import tp_mega_moe
+
+            mega = tp_mega_moe.get(self.experts, rows)
+        if mega is not None:
+            output = self._mega_row_sharded_sum(mega, hidden_states, rows, hidden_rows)
+        else:
+            output = self._native_row_sharded_sum(hidden_states, rows, hidden_rows)
+        if resident:
+            residual = output.new_empty((rows.num_tokens, *output.shape[1:]))
+            owned = rows.owned(residual)
+            real = owned.shape[0]
+            if prefix_rows is None:
+                owned.copy_(output[:real])
+            else:
+                torch.add(output[:real], prefix_rows[:real], out=owned)
+            return residual
+        if prefix_rows is not None:
+            output += prefix_rows
+        if before_gather is not None:
+            before_gather()
+        return rows.gather(output)
+
+    def _native_row_sharded_sum(
+        self,
+        hidden_states: torch.Tensor,
+        rows,
+        hidden_rows: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """This rank's rows of the routed + shared output: the router and
+        latent rows gathered, the routed experts on every row, both partials
+        reduce-scattered."""
         router_logits, routed_input = self._row_sharded_front(
             hidden_states, rows, hidden_rows
         )
@@ -1031,37 +1071,42 @@ class KimiSparseMoeBlock(nn.Module):
         else:
             self.experts(routed_input, router_logits, out=routed_output)
         if shared_rows is not None:
-            output = (
+            return (
                 self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
                 + shared_rows()
             )
-        elif rows.group_rs:
+        if rows.group_rs:
             _log_row_tail_group_rs()
             routed_rows, shared_rows = rows.scatter_pair(
                 routed_output, self._row_sharded_shared(hidden_states, rows)
             )
-            output = self._apply_routed_norm_and_up_proj(routed_rows) + shared_rows
-        else:
-            routed_output = self._apply_routed_norm_and_up_proj(
-                rows.scatter(routed_output)
-            )
-            output = routed_output + rows.scatter(
-                self._row_sharded_shared(hidden_states, rows)
-            )
-        if resident:
-            residual = output.new_empty((rows.num_tokens, *output.shape[1:]))
-            owned = rows.owned(residual)
-            real = owned.shape[0]
-            if prefix_rows is None:
-                owned.copy_(output[:real])
-            else:
-                torch.add(output[:real], prefix_rows[:real], out=owned)
-            return residual
-        if prefix_rows is not None:
-            output += prefix_rows
-        if before_gather is not None:
-            before_gather()
-        return rows.gather(output)
+            return self._apply_routed_norm_and_up_proj(routed_rows) + shared_rows
+        routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
+        return routed_output + rows.scatter(
+            self._row_sharded_shared(hidden_states, rows)
+        )
+
+    def _mega_row_sharded_sum(
+        self,
+        mega,
+        hidden_states: torch.Tensor,
+        rows,
+        hidden_rows: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """This rank's rows of the routed + shared output with MegaMoeTP: the
+        router and latent down projection on this rank's rows only (the merged
+        front weight's last rows, as `_row_sharded_front`), the top-k on them,
+        one MegaMoeTP launch (gather, experts, BF16 combine and reduce-scatter
+        inside), then the shared partial reduce-scattered alone."""
+        if hidden_rows is None:
+            hidden_rows = rows.shard(hidden_states)
+        sizes = [self.num_experts, self.moe_hidden_size]
+        merged = self.front_proj.merged_weight
+        front = tgemm.mm(hidden_rows, merged[-sum(sizes) :], otype=dtypes.bf16)
+        logits_rows, latent_rows = front.split(sizes, dim=-1)
+        routed_rows = mega.routed_rows(self.experts, latent_rows, logits_rows)
+        shared_rows = rows.scatter(self._row_sharded_shared(hidden_states, rows))
+        return self._apply_routed_norm_and_up_proj(routed_rows) + shared_rows
 
     def _row_sharded_shared(self, hidden_states: torch.Tensor, rows) -> torch.Tensor:
         """The shared experts' partial over every row; into `rows.padded_rows`

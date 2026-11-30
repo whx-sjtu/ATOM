@@ -2281,3 +2281,89 @@ def test_side_on_wraps_each_stream_once(monkeypatch):
     s1, s2 = object(), object()
     a, b, c = (sequence_parallel._side_on(s) for s in (s1, s1, s2))
     assert a is b and a is not c and a.stream is s1 and c.stream is s2
+
+
+class _FakeMega:
+    """MegaMoeTP's contract on CPU ranks: this rank's rows of the TP-reduced
+    routed latent, the experts run on every rank's gathered rows."""
+
+    def routed_rows(self, experts, latent_rows, logits_rows):
+        _events.log.append(("mega", latent_rows.shape[0]))
+        group = sequence_parallel.get_tp_group()
+        latent = group.all_gather(latent_rows.contiguous())
+        logits = group.all_gather(logits_rows.contiguous())
+        return group.reduce_scatter_tensor(experts(latent, logits))
+
+
+def _install_mega(monkeypatch, module):
+    """Stand `module` in for tp_mega_moe, also where an earlier import already
+    bound the real one on its (namespace) package."""
+    import importlib
+
+    monkeypatch.setitem(sys.modules, "atom.model_ops.fused_moe.tp_mega_moe", module)
+    package = importlib.import_module("atom.model_ops.fused_moe")
+    monkeypatch.setattr(package, "tp_mega_moe", module, raising=False)
+
+
+def test_mega_prefill_is_off_unless_1(monkeypatch):
+    monkeypatch.delenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL", raising=False)
+    monkeypatch.delenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS", raising=False)
+    assert kimi.envs.ATOM_KIMI_K3_MEGA_MOE_PREFILL is False
+    assert kimi.envs.ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS == 4096
+
+
+@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
+@pytest.mark.parametrize("tokens", [13, 1027])
+def test_mega_prefill_runs_the_routed_experts_on_own_rows(
+    logged, monkeypatch, tokens, layer_num
+):
+    """With ATOM_KIMI_K3_MEGA_MOE_PREFILL the router and latent rows stay on this
+    rank (no front gather, no replicated experts call from the block) and the
+    routed latent comes from the MegaMoE launch; the layer sums as the
+    replicated row tail does."""
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4")
+    layers = _layers(layer_num)
+    _merge_front(monkeypatch, [layer.block_sparse_moe for layer in layers])
+    inputs = _inputs(tokens)
+
+    def forward(rank):
+        return layers[rank](None, *(x.clone() for x in inputs))
+
+    replicated = logged(forward)
+    fake = _FakeMega()
+    module = SimpleNamespace(get=lambda experts, rows: fake)
+    _install_mega(monkeypatch, module)
+    monkeypatch.setenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL", "1")
+    mega = logged(forward)
+
+    chunk = -(-tokens // WORLD)
+    for (want, want_log), (got, log) in zip(replicated, mega):
+        names = [name for name, _ in log]
+        assert ("front_rows", chunk) in log and ("mega", chunk) in log
+        assert "gate" not in names and "routed_expert_down_proj" not in names
+        assert ("routed_expert_up_proj", chunk) in log
+        torch.testing.assert_close(got[0], want[0])
+        assert not got[1].any() and not got[2].any()
+
+
+def test_mega_prefill_needs_the_merged_front(logged, monkeypatch):
+    """Without a merged front weight the row tail keeps its own path even with
+    the switch on (the gate is never asked)."""
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4")
+    layers = _layers(BLOCK)
+    inputs = _inputs(13)
+
+    def forward(rank):
+        return layers[rank](None, *(x.clone() for x in inputs))
+
+    base = logged(forward)
+
+    def refuse(experts, rows):
+        raise AssertionError("asked without a merged front")
+
+    module = SimpleNamespace(get=refuse)
+    _install_mega(monkeypatch, module)
+    monkeypatch.setenv("ATOM_KIMI_K3_MEGA_MOE_PREFILL", "1")
+    for (want, want_log), (out, log) in zip(base, logged(forward)):
+        assert log == want_log
+        assert all(torch.equal(a, b) for a, b in zip(out, want))
