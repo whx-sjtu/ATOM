@@ -1011,13 +1011,13 @@ def side(monkeypatch):
 
 
 def test_side_rs_defaults(monkeypatch):
-    """The side reduce-scatter is off unless 1, from 4097 rows."""
+    """The side reduce-scatter is on unless 0, from 4097 rows."""
     monkeypatch.delenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", raising=False)
     monkeypatch.delenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", raising=False)
-    assert kimi.envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS is False
-    assert kimi.envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS == 4097
-    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "1")
     assert kimi.envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS is True
+    assert kimi.envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS == 4097
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "0")
+    assert kimi.envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS is False
 
 
 @pytest.mark.parametrize("latent", ["0", "1"], ids=["latent-off", "latent-on"])

@@ -1681,9 +1681,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reduce-scatter their partial on the TP group's pynccl communicator on a
     # priority -1 side stream, under the routed experts; it takes the place of
     # ..._GROUP_RS there. Changes the reduction order as ..._GROUP_RS=0 does.
-    # Off by default.
+    # On by default; 0 keeps ..._GROUP_RS on those steps.
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS": lambda: (
-        os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "0") == "1"
+        os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "1") == "1"
     ),
     # Eager row-sharded steps of at least ..._MEGA_MOE_PREFILL_MIN_TOKENS rows
     # run the routed latent experts as one AITER MegaMoeTP (ag_rs, bf16 comm)
