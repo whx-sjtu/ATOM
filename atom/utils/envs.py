@@ -1705,6 +1705,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA": lambda: (
         os.getenv("ATOM_KIMI_K3_MEGA_MOE_SHARED_SDMA", "1") == "1"
     ),
+    # MegaMoE's sticky timeout bits are read through an async GPU->CPU copy
+    # every 64 launches (raises one check later, no host sync). 1 restores the
+    # host-synchronizing read (a stall in the middle of a prefill forward).
+    "ATOM_KIMI_K3_MEGA_MOE_SYNC_CHECK": lambda: (
+        os.getenv("ATOM_KIMI_K3_MEGA_MOE_SYNC_CHECK", "0") == "1"
+    ),
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS": lambda: int(
         os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", "4097")
     ),

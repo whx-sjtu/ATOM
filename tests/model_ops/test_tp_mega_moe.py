@@ -29,7 +29,11 @@ class _Runtime:
         return None if local >= self.big_from else object()
 
     def poll_errors(self):
+        self.calls.append(("poll_errors",))
         return self.errors
+
+    def error_flag(self):
+        return torch.tensor([self.errors], dtype=torch.int32)
 
     def set_weights(self, **w):
         self.calls.append(("set_weights", w["w1"]))
@@ -59,9 +63,26 @@ def _rows(tokens, chunk=None, side_rs=False):
     )
 
 
+class _Event:
+    """torch.cuda.Event stand-in: query() is what the test sets"""
+
+    done = True
+
+    def record(self):
+        pass
+
+    def query(self):
+        return _Event.done
+
+
 @pytest.fixture
 def ready(monkeypatch):
     runtime = _Runtime()
+    monkeypatch.setattr(
+        mega, "_pinned_int64", lambda n: torch.zeros(n, dtype=torch.int64)
+    )
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    _Event.done = True
     monkeypatch.setattr(mega, "_RUNTIME", {"cpu:0": mega.TPMegaMoE(runtime)})
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     ctx = SimpleNamespace(in_hipgraph=False)
@@ -163,8 +184,10 @@ def test_routed_rows_routes_on_own_rows_and_launches_once(monkeypatch, ready):
     logits, latent = front.split([4, 6], dim=-1)
     out = mega._RUNTIME["cpu:0"].routed_rows(_experts(), latent, logits)
     assert seen == {"rows": 5, "routed": 4, "shared": 0}
+    # (the default timeout check is the async copy: no poll_errors host sync)
     assert runtime.calls[0] == ("set_weights", runtime.calls[0][1])
     assert runtime.calls[1] == ("forward", 5, torch.float32, torch.int32, True)
+    assert ("poll_errors",) not in runtime.calls
     torch.testing.assert_close(out, latent)
 
 
@@ -173,3 +196,49 @@ def test_timeout_bits_raise(ready):
     runtime.errors = 2
     with pytest.raises(RuntimeError, match="timed out"):
         mega._RUNTIME["cpu:0"].check()
+
+
+def test_async_check_raises_one_check_later_without_a_sync(ready):
+    runtime, _ = ready
+    m = mega._RUNTIME["cpu:0"]
+    m.check_async()  # first: posts a copy of clean bits
+    assert m._bits_pending
+    runtime.errors = 4
+    _Event.done = False
+    m.check_async()  # copy not landed yet: nothing read, nothing posted
+    assert m._bits_pending and int(m._bits_host[0]) == 0
+    _Event.done = True
+    m.check_async()  # reads the clean copy, posts a new one (bits 4 now)
+    assert int(m._bits_host[0]) == 4
+    with pytest.raises(RuntimeError, match="error bits 0x4"):
+        m.check_async()
+    assert ("poll_errors",) not in runtime.calls
+
+
+def test_async_check_reads_the_sdma_bit_too(ready):
+    m = mega._RUNTIME["cpu:0"]
+    m.shared_rs = SimpleNamespace(err=torch.tensor([1], dtype=torch.int32))
+    m.check_async()
+    with pytest.raises(RuntimeError, match="SDMA reduce-scatter 1"):
+        m.check_async()
+
+
+def test_sync_check_switch_restores_the_host_read(monkeypatch, ready):
+    runtime, _ = ready
+    monkeypatch.setenv("ATOM_KIMI_K3_MEGA_MOE_SYNC_CHECK", "1")
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.moe",
+        SimpleNamespace(
+            _select_logical=lambda layer, x, logits, r, s: (
+                torch.full((x.shape[0], 2), 0.5),
+                torch.zeros((x.shape[0], 2), dtype=torch.int64),
+            )
+        ),
+    )
+    front = torch.randn(3, 10)
+    logits, latent = front.split([4, 6], dim=-1)
+    mega._RUNTIME["cpu:0"].routed_rows(_experts(), latent, logits)
+    assert ("poll_errors",) in runtime.calls

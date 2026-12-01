@@ -33,7 +33,8 @@ logger = logging.getLogger("atom")
 
 # AITER's largest big-M tier, in local tokens.
 MAX_LOCAL_TOKENS = 8192
-# launches between two host reads of the sticky timeout bits (one sync each)
+# launches between two reads of the sticky timeout bits (async copies; with
+# ATOM_KIMI_K3_MEGA_MOE_SYNC_CHECK=1 host syncs)
 CHECK_EVERY = 64
 
 
@@ -129,6 +130,11 @@ def weight_layout_mismatch(experts) -> str | None:
     return None
 
 
+def _pinned_int64(n: int) -> torch.Tensor:
+    """A pinned host buffer for the async copies of the timeout bits."""
+    return torch.zeros(n, dtype=torch.int64).pin_memory()
+
+
 def _weights(experts):
     return {
         "w1": experts.w13_weight,
@@ -146,6 +152,10 @@ class TPMegaMoE:
         # AITER's SdmaReduceScatter for the shared-expert partial, or None (NCCL)
         self.shared_rs = shared_rs
         self.launches = 0
+        # async read of the sticky timeout bits: pinned host copy + its event
+        self._bits_host = None
+        self._bits_copied = None
+        self._bits_pending = False
 
     @staticmethod
     def build(
@@ -209,8 +219,13 @@ class TPMegaMoE:
     def finish_shared(self) -> torch.Tensor:
         """This rank's rows of the reduced shared partial (BF16, fp32 sum). The
         sticky wait bit of earlier calls is read (a host sync) every
-        CHECK_EVERY calls, with the MegaMoeTP launches' check."""
-        if self.launches % CHECK_EVERY == 1 and self.shared_rs.poll_errors():
+        CHECK_EVERY calls, with the MegaMoeTP launches' check (by default
+        through the async copy of check_async, no host sync)."""
+        if (
+            envs.ATOM_KIMI_K3_MEGA_MOE_SYNC_CHECK
+            and self.launches % CHECK_EVERY == 1
+            and self.shared_rs.poll_errors()
+        ):
             raise RuntimeError(
                 "Kimi-K3 MegaMoE prefill: an SDMA reduce-scatter wait timed out; "
                 "the output of a recent step is invalid"
@@ -231,6 +246,36 @@ class TPMegaMoE:
                 f"{bits:#x}); the output of a recent step is invalid"
             )
 
+    def check_async(self):
+        """Raise if an earlier launch's wait (MegaMoeTP's or the SDMA
+        reduce-scatter's) timed out, without a host sync: the sticky bits are
+        copied to pinned host memory (async) and read once that copy has landed,
+        at a later check. A timeout then surfaces one or two checks late; it
+        invalidates the outputs since it either way and is fatal."""
+        if self._bits_pending and self._bits_copied.query():
+            self._bits_pending = False
+            bits, sdma = (int(v) for v in self._bits_host.tolist())
+            if bits or sdma:
+                raise RuntimeError(
+                    "Kimi-K3 MegaMoE prefill: a wait timed out (MegaMoeTP error "
+                    f"bits {bits:#x}, SDMA reduce-scatter {sdma}); the output of a "
+                    "recent step is invalid"
+                )
+        if self._bits_pending:
+            return
+        flag = self.runtime.error_flag().reshape(-1)[:1].to(torch.int64)
+        sdma = (
+            self.shared_rs.err.reshape(-1)[:1].to(torch.int64)
+            if self.shared_rs is not None
+            else torch.zeros_like(flag)
+        )
+        if self._bits_host is None:
+            self._bits_host = _pinned_int64(2)
+            self._bits_copied = torch.cuda.Event()
+        self._bits_host.copy_(torch.cat([flag, sdma]), non_blocking=True)
+        self._bits_copied.record()
+        self._bits_pending = True
+
     def routed_rows(self, experts, latent_rows, logits_rows) -> torch.Tensor:
         """This rank's rows of the TP-reduced routed latent [rows, hidden]."""
         from atom.model_ops.moe import _select_logical
@@ -241,7 +286,10 @@ class TPMegaMoE:
         )
         weights, ids = experts.quant_method.place_experts(experts, weights, ids)
         if self.launches % CHECK_EVERY == 0:
-            self.check()
+            if envs.ATOM_KIMI_K3_MEGA_MOE_SYNC_CHECK:
+                self.check()
+            else:
+                self.check_async()
         self.runtime.set_weights(**_weights(experts))
         out = latent_rows.new_empty(latent_rows.shape)
         self.runtime.forward(
