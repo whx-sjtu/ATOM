@@ -727,7 +727,7 @@ def gemv_loads(c, rg, chunks, paired: bool = False):
     if const_expr(c.get("wlive") is not None):
         # a slot this wave does not stream (``gemv_view``): every load out of
         # range, zeros with no memory traffic
-        nbytes = uniform(c["wlive"].select(fx.Int32(nbytes), fx.Int32(0)))
+        nbytes = fx.Int64(uniform(c["wlive"].select(fx.Int32(nbytes), fx.Int32(0))))
     r_w = rsrc(c["args"]["w_in"], nbytes)
     row0 = fx.min(rg, GEMV_TASKS - 1) * ROWS
     return [
@@ -1143,12 +1143,12 @@ def spread_units(c, plan, xw, m, first, end, nslots):
         units.append(q)
         lives.append(live)
     accs = gemv_rows(c, plan, xw, slots)
+    words = [accs[k].bitcast(fx.Int32) for k in range(nslots)]
+    ats = [(units[k] * 64 + lane) * 4 for k in range(nslots)]
     for k in range_constexpr(nslots):
         if lives[k]:
-            words = accs[k].bitcast(fx.Int32)
-            at = (units[k] * 64 + lane) * 4
-            c["put_words"](c["pacc"], at, [words[0], words[1]])
-            c["put_words"](c["pacc"], at + 2, [words[2], words[3]])
+            c["put_words"](c["pacc"], ats[k], [words[k][0], words[k][1]])
+            c["put_words"](c["pacc"], ats[k] + 2, [words[k][2], words[k][3]])
     stamp(c["on"], c["tls"], c["tid"], 6)
     # every wave's x reads done before a KDA task takes the LDS
     gpu.barrier()
