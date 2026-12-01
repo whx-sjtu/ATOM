@@ -198,6 +198,28 @@ def test_timeout_bits_raise(ready):
         mega._RUNTIME["cpu:0"].check()
 
 
+def test_memory_options_shrink_the_unused_parts():
+    from dataclasses import dataclass
+
+    @dataclass
+    class New:
+        bigm_min_tokens: int | None = None
+        bigm_rows_gather: bool = True
+
+    @dataclass
+    class Old:
+        bigm_min_tokens: int | None = None
+
+    assert mega._memory_options(New, 8) == {
+        "bigm_min_tokens": 512,
+        "bigm_rows_gather": False,
+    }
+    # (an AITER build without the field: only the small engine's size)
+    assert mega._memory_options(Old, 8) == {"bigm_min_tokens": 512}
+    # every step the gate takes is big-M at the default threshold already
+    assert 4096 // 8 >= mega.BIGM_PAD
+
+
 def test_async_check_raises_one_check_later_without_a_sync(ready):
     runtime, _ = ready
     m = mega._RUNTIME["cpu:0"]

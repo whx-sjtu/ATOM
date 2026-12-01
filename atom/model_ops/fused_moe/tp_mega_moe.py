@@ -130,6 +130,23 @@ def weight_layout_mismatch(experts) -> str | None:
     return None
 
 
+# the big-M kernel's local rows are multiples of this (AITER's PAD): its smallest batch
+BIGM_PAD = 64
+
+
+def _memory_options(config_cls, world_size: int) -> dict:
+    """MegaMoeTPConfig fields that keep what MegaMoE takes out of the KV budget down to what
+    these steps use: only the big-M kernel runs (takes_local), so the small engine is sized
+    for batches below PAD local rows only (bigm_min_tokens: big-M from PAD local rows on;
+    every step this module takes has >= ATOM_KIMI_K3_MEGA_MOE_PREFILL_MIN_TOKENS rows and
+    ran big-M already), and no fused tail is taken, so the big-M arena's rows-gather
+    region is left out (bigm_rows_gather, AITER builds that have it)."""
+    opts = {"bigm_min_tokens": BIGM_PAD * world_size}
+    if "bigm_rows_gather" in getattr(config_cls, "__dataclass_fields__", {}):
+        opts["bigm_rows_gather"] = False
+    return opts
+
+
 def _pinned_int64(n: int) -> torch.Tensor:
     """A pinned host buffer for the async copies of the timeout bits."""
     return torch.zeros(n, dtype=torch.int64).pin_memory()
@@ -186,6 +203,7 @@ class TPMegaMoE:
                 comm_dtype="bf16",
                 ar_gather="bf16",
                 act_dtype="fp4",
+                **_memory_options(MegaMoeTPConfig, tp_group.world_size),
             ),
             **_weights(experts),
             group=tp_group.cpu_group,
