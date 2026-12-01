@@ -124,6 +124,43 @@ TL_POINTS = 15
 
 assert NA + GEMV_CTAS <= BLOCKS and NA == 8 * GSL
 
+# ``KdaPreBuild.spread``: a unit is one wave's MFMA chain of one row group (its
+# K chunks u, u + WAVES, ..: wave-unit u), 16 x 896 bf16 of the weight. The
+# GEMV CTAs with a second row group hand its last ``spread`` wave-units to the
+# spare CTAs past the GEMV's (from kernel start) and the AttnRes ones (after
+# their seam), which return each as its 16 x 16 fp32 accumulator (PACC).
+SPARE = BLOCKS - NA - GEMV_CTAS  # 3
+SPREAD_OWNERS = GEMV_TASKS // 2  # 196
+
+
+def spread_plan(m: int) -> tuple[int, int, int]:
+    """(units, a spare CTA's, the AttnRes CTAs' together) of ``spread`` m.
+    Unit q is wave-unit WAVES - m + q % m of row group 2 (q // m) + 1; a
+    spare CTA takes as many as a GEMV CTA keeps, units 0 .. on the spares,
+    the rest split evenly over the AttnRes CTAs."""
+    units = SPREAD_OWNERS * m
+    spare = 2 * WAVES - m
+    seam = units - SPARE * spare
+    assert 0 < m < WAVES and 0 < seam and -(-seam // NA) <= 2 * WAVES, m
+    return units, spare, seam
+
+
+def spread_span(m: int, bid, spare_cta: bool):
+    """The units (first, end) ``spread`` m puts on spare CTA ``bid`` - NA -
+    GEMV_CTAS, or AttnRes CTA ``bid`` (``spread_plan``); ints or traced."""
+    _, spare, seam = spread_plan(m)
+    if spare_cta:
+        first = (bid - NA - GEMV_CTAS) * spare
+        return first, first + spare
+    return SPARE * spare + bid * seam // NA, SPARE * spare + (bid + 1) * seam // NA
+
+
+def spread_slots(m: int, spare_cta: bool) -> int:
+    """``spread_units``' slots a wave on such a CTA: units at most / WAVES."""
+    _, spare, seam = spread_plan(m)
+    return -(-(spare if spare_cta else -(-seam // NA)) // WAVES)
+
+
 # Token groups. A step wider than ``TG`` rows runs its per-token stages (the
 # AttnRes slice / gate / mix) a group at a time on the 16-row code, and its
 # GEMV streams each weight slab once for every group (``group_view``); a
@@ -314,6 +351,12 @@ class KdaPreBuild:
     # part its share, so no part waits for the others' reads
     # (``kda_head_conv_state``)
     cs_late: bool = field(default=False, metadata={"sym": "cl"})
+    # One token group only: the last ``spread`` waves' share of each GEMV
+    # CTA's second row group streamed by the CTAs the GEMV leaves idle -- the
+    # spare ones past it from the start, the AttnRes ones once their seam is
+    # done -- and handed back unreduced (``gemv_spread``), so all 256 CUs
+    # stream the in_proj weight. Every sum and its order kept. 0 off
+    spread: int = field(default=0, metadata={"sym": "sp"})
 
 
 KDA_TAIL = ("own_qk", "early_in", "cs_late")
@@ -326,7 +369,12 @@ ABLATE_X = 8  # the GEMV's x rows zeros, never loaded (their LDS staging kept)
 
 # fields a build names only off their default, so a serving build's symbol (and
 # LLVM's register choice with it) is the one it had before they existed
-_UNNAMED_DEFAULT = {"ablate": 0, "w_ahead": 1, **{f: False for f in KDA_TAIL}}
+_UNNAMED_DEFAULT = {
+    "ablate": 0,
+    "w_ahead": 1,
+    **{f: False for f in KDA_TAIL},
+    "spread": 0,
+}
 
 
 def symbol(key: KdaPreBuild) -> str:
@@ -393,6 +441,9 @@ def scratch_layout(key: KdaPreBuild) -> dict:
         # a head's readers done with what its writer overwrites (``readers_done``)
         "rdone": s * NH * NVCH,
     }
+    if key.spread:
+        # a unit's accumulator: (unit, lane, element) (``gemv_spread``)
+        pairs["pacc"] = spread_plan(key.spread)[0] * 64 * 4
     return pair_layout(pairs.items())
 
 
@@ -672,7 +723,12 @@ def gemv_loads(c, rg, chunks, paired: bool = False):
     # and a buffer load past num_records returns zero
     if const_expr(c["ablate"] & ABLATE_WEIGHTS):
         return [[fx.Vector.filled(4, 0, fx.Int32) for _ in range(4)] for _ in chunks]
-    r_w = rsrc(c["args"]["w_in"], FUSED * HIDDEN * 2)
+    nbytes = FUSED * HIDDEN * 2
+    if const_expr(c.get("wlive") is not None):
+        # a slot this wave does not stream (``gemv_view``): every load out of
+        # range, zeros with no memory traffic
+        nbytes = uniform(c["wlive"].select(fx.Int32(nbytes), fx.Int32(0)))
+    r_w = rsrc(c["args"]["w_in"], nbytes)
     row0 = fx.min(rg, GEMV_TASKS - 1) * ROWS
     return [
         gemv.chunk_ops(r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired)
@@ -699,7 +755,7 @@ def load_x(c, i0: int, ni: int):
     single-slab case and is what every build up to S=8 does.
     """
     tid = c["tid"]
-    words = x_words(c["S"], ni)
+    words = x_words(c["S"], ni, c.get("xph", 0))
     for i in range_constexpr((words + THREADS - 1) // THREADS):
         v, at = x_chunk(c, i0, ni, fx.min(tid + THREADS * i, words - 1))
         if tid + THREADS * i < words:
@@ -707,17 +763,30 @@ def load_x(c, i0: int, ni: int):
     gpu.barrier()
 
 
-def x_words(s: int, ni: int) -> int:
-    """The 16 B chunks of every token's column groups ``ni`` (``load_x``)."""
-    return s * ni * KGROUP // 8
+def x_words(s: int, ni: int, ph0: int = 0) -> int:
+    """The 16 B chunks of every token's column groups ``ni`` (``load_x``), of
+    the K chunks of wave phases ph0 .. only (``c["xph"]``: ``spread_units``)."""
+    return s * ni * (WAVES - ph0) * KCH // 8
+
+
+def x_at(e, ni: int, ph0: int = 0):
+    """(token, slab column) of chunk ``e`` of an x slab of ``ni`` column
+    groups (``x_chunk``), of phases ph0 .. only; ints or traced."""
+    if ph0 == 0:
+        cols = ni * KGROUP
+        return e // (cols // 8), e % (cols // 8) * 8
+    span = (WAVES - ph0) * KCH  # a group's columns from phase ph0 on
+    per = ni * span // 8
+    r = e % per * 8
+    return e // per, r // span * KGROUP + ph0 * KCH + r % span
 
 
 def x_chunk(c, i0: int, ni: int, e):
     """Chunk ``e`` of the x slab of column groups ``i0 .. i0 + ni``: its 16 B
     from XBUF and its LDS address (token rows ``xrow`` apart, the slab from
-    local column 0)."""
-    cols = ni * KGROUP
-    t, k = e // (cols // 8), e % (cols // 8) * 8
+    local column 0). ``c["xph"]``: only phases xph .. of each group, at the
+    LDS columns they always take."""
+    t, k = x_at(e, ni, c.get("xph", 0))
     if const_expr(c["ablate"] & ABLATE_X):
         return fx.Vector.filled(4, 0, fx.Int32), c["xl"] + (t * c["xrow"] + k) // 2
     v = fx.Vector(
@@ -753,7 +822,7 @@ def x_wave_stage(c, i0: int, ni: int):
     if const_expr(not c["ablate"] & ABLATE_ATTN):  # noqa: SIM102
         if lane < NA:
             c["poll"]([(c["xrdy"], lane, 1)])
-    words = x_words(s, ni)
+    words = x_words(s, ni, c.get("xph", 0))
     n = (words + 63) // 64
     # X_BATCH loads in flight, then their stores: a store after each load
     # waits a round trip a chunk
@@ -794,16 +863,30 @@ def gemv_slab(c, ops, ni: int, acc):
     return acc
 
 
+def spread_row_sum(c, r, t, own):
+    """``row_sum`` with waves ``own`` .. read from ``red1``, where
+    ``gemv_spread`` put their units' accumulators: the same sum, same order."""
+    tot = fx.Float32(0.0)
+    for w in range(WAVES):
+        base, ww = (c["red"], w) if w < own else (c["red1"], w - own)
+        tot = tot + fx.ptr_load(base + ((ww * 64 + 16 * (r // 4) + t) * 4 + r % 4))
+    return tot
+
+
 @traced
-def gemv_finish(c, rg, acc):
-    """A finished accumulator reduced across waves -> bf16 PROJ (and proj_dbg)."""
+def gemv_finish(c, rg, acc, own=WAVES):
+    """A finished accumulator reduced across waves -> bf16 PROJ (and proj_dbg).
+    ``own`` < WAVES: waves ``own`` .. streamed elsewhere (``gemv_spread``)."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if (tid < ROWS * s) & (rg < GEMV_TASKS):
         r = tid % ROWS
         tt = tid // ROWS
-        v = bf16r(row_sum(red, r, tt))
+        if const_expr(own < WAVES):
+            v = bf16r(spread_row_sum(c, r, tt, own))
+        else:
+            v = bf16r(row_sum(red, r, tt))
         c["put"](c["proj"], tt * NPROJ + rg * ROWS + r, v)
         if const_expr(c["debug"]):
             bo.buffer_store(
@@ -932,6 +1015,143 @@ def gemv_groups(c, gi):
     for g in range_constexpr(G):
         gemv_finish(group_view(c, g), rg0, acc0[g])
         gemv_finish(group_view(c, g), rg1, acc1[g])
+
+
+def gemv_view(c, u, live):
+    """``c`` for a ``gemv_rows`` slot of wave-unit ``u`` (K chunks u, u +
+    WAVES, ..; a wave's own is u = its wave), its weight loads off where
+    ``live`` is false (``gemv_loads``)."""
+    return {**c, "wave": u, "wlive": live}
+
+
+@traced
+def gemv_rows(c, plan, xw, slots):
+    """A one-group step's GEMV on this CTA: each wave's MFMA chains of up to
+    two slots ``[(view, rg)]`` (``gemv_view``; ``c`` itself: the wave's own
+    chunks of row group rg) over the x slabs of ``plan``. The first slot's
+    first slab, and the second's first half, are issued at kernel start, so
+    those loads are in flight across the wait for x -- the role split exists
+    for this. ``xw``: ``x_wave``. Returns the accumulators, a slot each."""
+    c0, rg0 = slots[0][0], slots[0][1]
+    two = len(slots) > 1
+    if const_expr(two):
+        c1, rg1 = slots[1][0], slots[1][1]
+    if const_expr(xw):  # noqa: SIM102
+        if c["wave"] == WAVES - 1:
+            x_wave_stage(c, plan[0][0], plan[0][1])
+    ops0 = gemv_loads(c0, rg0, range(plan[0][0], plan[0][0] + plan[0][1]))
+    half0 = min(4, plan[0][1])
+    if const_expr(two):
+        ops1_0 = gemv_loads(c1, rg1, range(plan[0][0], plan[0][0] + half0))
+    if const_expr(xw):
+        gpu.barrier()
+    else:
+        await_x(c)
+    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+    # ``range_constexpr`` + indexing, not ``enumerate``: flydsl AST-rewrites
+    # this body, and a ``for`` over an arbitrary Python iterable with tuple
+    # unpacking is not a form the rewriter is meant to see.
+    for sl in range_constexpr(len(plan)):
+        i0 = plan[sl][0]
+        ni = plan[sl][1]
+        if const_expr(sl):
+            # the slab's own weights, then the previous slab's readers
+            # before its LDS is overwritten
+            ops0 = gemv_loads(c0, rg0, range(i0, i0 + ni))
+            gpu.barrier()
+        if const_expr(sl or not xw):
+            load_x(c, i0, ni)
+        if const_expr(sl == 0):
+            stamp(c["on"], c["tls"], c["tid"], 4)
+        # the second group's first half in flight under the first's MFMAs. 4
+        # is what the single-slab path has always issued, so a build that
+        # still takes one slab keeps its exact schedule.
+        half = min(4, ni)
+        if const_expr(two):
+            if const_expr(sl == 0):
+                ops1 = ops1_0
+            else:
+                ops1 = gemv_loads(c1, rg1, range(i0, i0 + half))
+        acc0 = gemv_slab(c0, ops0, ni, acc0)
+        if const_expr(two):
+            ops1 = ops1 + gemv_loads(c1, rg1, range(i0 + half, i0 + ni))
+            acc1 = gemv_slab(c1, ops1, ni, acc1)
+    accs = [acc0]
+    if const_expr(two):
+        accs.append(acc1)
+    return accs
+
+
+@traced
+def gemv_spread(c, plan, xw, m):
+    """``KdaPreBuild.spread`` m. A GEMV CTA's last m waves stream no second
+    row group: those wave-units (``spread_plan``) are streamed on the spare
+    CTAs and the AttnRes ones (``spread_units``), and each such wave polls
+    its unit's accumulator into ``red1`` once its first group is done, under
+    the other waves' second; ``gemv_finish`` then sums the eight in wave
+    order as ever."""
+    bid, wave, lane, tid = c["bid"], c["wave"], c["lane"], c["tid"]
+    own = WAVES - m
+    if (bid >= NA) & (bid < NA + GEMV_CTAS):
+        enter_stage("k1.gemv")
+        gi = bid - NA
+        rg1 = 2 * gi + 1
+        has1 = rg1 < GEMV_TASKS
+        accs = gemv_rows(
+            c,
+            plan,
+            xw,
+            [(c, 2 * gi), (gemv_view(c, wave, (wave < own) & has1), rg1)],
+        )
+        if (wave >= own) & has1:
+            j = wave - own
+            at = ((gi * m + j) * 64 + lane) * 4
+            got = c["poll"]([(c["pacc"], at, 2), (c["pacc"], at + 2, 2)])
+            words = [got[0][0], got[0][1], got[1][0], got[1][1]]
+            fx.ptr_store(
+                fx.Vector.from_elements(words, fx.Int32).bitcast(fx.Float32),
+                c["red1"] + (j * 64 + lane) * 4,
+            )
+        gemv_finish(c, 2 * gi, accs[0])
+        stamp(c["on"], c["tls"], tid, 5)
+        gemv_finish(c, rg1, accs[1], own)
+        stamp(c["on"], c["tls"], tid, 6)
+    if bid >= NA + GEMV_CTAS:
+        s0, s1 = spread_span(m, bid, True)
+        spread_units(c, plan, xw, m, s0, s1, spread_slots(m, True))
+    if bid < NA:
+        a0, a1 = spread_span(m, bid, False)
+        spread_units(c, plan, xw, m, a0, a1, spread_slots(m, False))
+
+
+@traced
+def spread_units(c, plan, xw, m, first, end, nslots):
+    """``gemv_spread``'s units first .. end on this CTA, unit first + WAVES k
+    + wave in slot k: its wave-unit's chain of its row group, as that group's
+    own GEMV CTA would run it (``gemv_rows``), its accumulator -> PACC."""
+    wave, lane = c["wave"], c["lane"]
+    enter_stage("k1.spread")
+    # every unit here is of phase WAVES - m .. : x of those K chunks only
+    c = {**c, "xph": WAVES - m}
+    slots, units, lives = [], [], []
+    for k in range_constexpr(nslots):
+        q = first + WAVES * k + wave
+        live = q < end
+        q = uniform(fx.min(q, end - 1))
+        slots.append((gemv_view(c, WAVES - m + q % m, live), 2 * (q // m) + 1))
+        units.append(q)
+        lives.append(live)
+    accs = gemv_rows(c, plan, xw, slots)
+    for k in range_constexpr(nslots):
+        if lives[k]:
+            words = accs[k].bitcast(fx.Int32)
+            at = (units[k] * 64 + lane) * 4
+            c["put_words"](c["pacc"], at, [words[0], words[1]])
+            c["put_words"](c["pacc"], at + 2, [words[2], words[3]])
+    stamp(c["on"], c["tls"], c["tid"], 6)
+    # every wave's x reads done before a KDA task takes the LDS
+    gpu.barrier()
 
 
 # ---------------------------------------------------------------- kda, ReplaySSM
@@ -1814,6 +2034,7 @@ def build(key: KdaPreBuild):
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
     lay = scratch_layout(key)
+    regions = tuple(lay)
     # per-token stages and the x staging hold one token group (``TG``)
     G = groups(s)
     sg = min(s, TG)
@@ -1832,11 +2053,23 @@ def build(key: KdaPreBuild):
     # past one token group the GEMV stages a unit at a time in two buffers
     # (``gemv_groups``)
     xl_words = max(sg * xrow, 2 * TG * xu_row(key.gemv_unit) if G > 1 else 0) // 2
-    assert xl_words * 4 + LDS_FIXED <= LDS_LIMIT, "x staging exceeds LDS"
+    # ``spread``: the streamed-elsewhere waves' accumulators (``gemv_spread``)
+    red1_words = key.spread * 64 * 4
+    assert (xl_words + red1_words) * 4 + LDS_FIXED <= LDS_LIMIT, "x staging exceeds LDS"
+    assert not key.spread or G == 1, "spread: one token group"
 
-    @fx.struct
-    class GemvLds:
-        xl: fx.Array[fx.Int32, xl_words, 16]
+    if key.spread:
+
+        @fx.struct
+        class GemvLds:
+            xl: fx.Array[fx.Int32, xl_words, 16]
+            red1: fx.Array[fx.Float32, red1_words, 16]
+
+    else:
+
+        @fx.struct
+        class GemvLds:
+            xl: fx.Array[fx.Int32, xl_words, 16]
 
     head = head_tasks(s, L)
     assert not lds_refusal(key), lds_refusal(key)
@@ -1936,6 +2169,7 @@ def build(key: KdaPreBuild):
             "kda0": key.kda0,
             "write_idx": key.write_idx,
             "put": mb.put,
+            "put_words": mb.put_words,
             "poll": mb.poll,
             "red": lds.red.ptr,
             "vals": al.vals.ptr,
@@ -1991,8 +2225,10 @@ def build(key: KdaPreBuild):
                 "proj_dbg": proj_dbg,
             },
         }
-        for region in ("part", "wgt", "msq", "xrdy", "proj", "qk", "onrm", "rdone"):
+        for region in regions:
             c[region] = sreg(scratch, lay[region][0], region)
+        if const_expr(key.spread):
+            c["red1"] = gl.red1.ptr
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
@@ -2007,59 +2243,17 @@ def build(key: KdaPreBuild):
                 enter_stage("k1.gemv")
                 gemv_groups(c, bid - NA)
                 stamp(on, tls, tid, 6)
-        if const_expr(G == 1):  # noqa: SIM102
+        if const_expr(G == 1 and not key.spread):  # noqa: SIM102
             if bid >= NA:
                 enter_stage("k1.gemv")
                 gi = bid - NA
-                rg0 = 2 * gi
-                rg1 = 2 * gi + 1
-                # the first slab's first group, and the second group's first half,
-                # at kernel start, so those loads are in flight across the wait for
-                # x -- the role split exists for this
-                xw = x_wave(s)
-                if const_expr(xw):  # noqa: SIM102
-                    if c["wave"] == WAVES - 1:
-                        x_wave_stage(c, plan[0][0], plan[0][1])
-                ops0 = gemv_loads(c, rg0, range(plan[0][0], plan[0][0] + plan[0][1]))
-                half0 = min(4, plan[0][1])
-                ops1_0 = gemv_loads(c, rg1, range(plan[0][0], plan[0][0] + half0))
-                if const_expr(xw):
-                    gpu.barrier()
-                else:
-                    await_x(c)
-                acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
-                acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
-                # ``range_constexpr`` + indexing, not ``enumerate``: this is inside
-                # the kernel body, which flydsl AST-rewrites, and a ``for`` over an
-                # arbitrary Python iterable with tuple unpacking is not a form the
-                # rewriter is meant to see.
-                for sl in range_constexpr(len(plan)):
-                    i0 = plan[sl][0]
-                    ni = plan[sl][1]
-                    if const_expr(sl):
-                        # the slab's own weights, then the previous slab's readers
-                        # before its LDS is overwritten
-                        ops0 = gemv_loads(c, rg0, range(i0, i0 + ni))
-                        gpu.barrier()
-                    if const_expr(sl or not xw):
-                        load_x(c, i0, ni)
-                    if const_expr(sl == 0):
-                        stamp(on, tls, tid, 4)
-                    # the second group's first half in flight under the first's
-                    # MFMAs. 4 is what the single-slab path has always issued, so a
-                    # build that still takes one slab keeps its exact schedule.
-                    half = min(4, ni)
-                    if const_expr(sl == 0):
-                        ops1 = ops1_0
-                    else:
-                        ops1 = gemv_loads(c, rg1, range(i0, i0 + half))
-                    acc0 = gemv_slab(c, ops0, ni, acc0)
-                    ops1 = ops1 + gemv_loads(c, rg1, range(i0 + half, i0 + ni))
-                    acc1 = gemv_slab(c, ops1, ni, acc1)
-                gemv_finish(c, rg0, acc0)
+                accs = gemv_rows(c, plan, x_wave(s), [(c, 2 * gi), (c, 2 * gi + 1)])
+                gemv_finish(c, 2 * gi, accs[0])
                 stamp(on, tls, tid, 5)
-                gemv_finish(c, rg1, acc1)
+                gemv_finish(c, 2 * gi + 1, accs[1])
                 stamp(on, tls, tid, 6)
+        if const_expr(G == 1 and key.spread):
+            gemv_spread(c, plan, x_wave(s), key.spread)
         if const_expr(not key.ablate & ABLATE_KDA):
             kda_tasks(c, on, tls)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)

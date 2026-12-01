@@ -969,6 +969,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MONO_K1_EARLY_IN": lambda: os.getenv("ATOM_MONO_K1_EARLY_IN", "1") == "1",
     # a head split over parts writes its conv state after the norm's poll
     "ATOM_MONO_K1_CS_LATE": lambda: os.getenv("ATOM_MONO_K1_CS_LATE", "1") == "1",
+    # Kimi-K3 mono K1 at one token group (<= 16 rows): the in_proj weight streamed
+    # on all 256 CUs, the last N waves' share of each GEMV CTA's second row group
+    # on the spare and AttnRes CTAs (kda.KdaPreBuild.spread). Same sums. 0 off.
+    "ATOM_MONO_K1_SPREAD": lambda: int(os.getenv("ATOM_MONO_K1_SPREAD", "0")),
     # gfx950 mono mailbox retry spacing in s_sleep units (1..127, unset: 16).
     # Read and checked by atom/mono/polling.py at import, which needs no ATOM
     # import; 1 restores the pre-backoff polling (ROCm/ATOM#3369).

@@ -44,10 +44,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-from atom.distributed.group_agreement import group_agree
+from atom.distributed.group_agreement import group_agree, group_max, group_min
 from atom.models.kimi_k3.mono.config import (
     MAX_ROWS,
+    TOKEN_GROUP,
     Dims,
+    groups,
     layer_block,
 )
 from atom.models.kimi_k3.mono.kernels import layer as k2
@@ -154,8 +156,11 @@ def _lean_k1(key: k1.KdaPreBuild) -> k1.KdaPreBuild | None:
     ``kda.gemv_staging`` keeps two groups, so only where those do not fit), or
     at one already x a unit less ahead (``x_ahead``: K4's 7 and 9 batches
     spilled at four). One with its weights two units ahead
-    (``ATOM_MONO_K1_W_AHEAD``) falls back to the staging it replaced. The same
-    sums either way."""
+    (``ATOM_MONO_K1_W_AHEAD``) falls back to the staging it replaced, one
+    whose weights are spread (``ATOM_MONO_K1_SPREAD``) to its own CTAs'. The
+    same sums either way."""
+    if key.spread:
+        return replace(key, spread=0)
     if key.w_ahead > 1:
         fields = k1.KdaPreBuild.__dataclass_fields__
         staging = {f: fields[f].default for f in ("gemv_unit", "x_ahead")}
@@ -226,6 +231,17 @@ def _agree_skip_padding(group) -> bool:
     return _agree_env("ATOM_MONO_K2_SKIP_PADDING", group)
 
 
+def _agree_k1_spread(group) -> int:
+    """``ATOM_MONO_K1_SPREAD``, the same on every TP rank: the ranks' K1 builds
+    must be one schedule."""
+    requested = envs.ATOM_MONO_K1_SPREAD
+    if not 0 <= requested < k1.WAVES:
+        raise RuntimeError(f"ATOM_MONO_K1_SPREAD={requested}: 0 .. {k1.WAVES - 1}")
+    if group_max(requested, group) != group_min(requested, group):
+        raise RuntimeError("ATOM_MONO_K1_SPREAD differs across TP ranks")
+    return requested
+
+
 def _agree_k1_w_ahead(group) -> bool:
     """``ATOM_MONO_K1_W_AHEAD``, the same on every TP rank: the ranks' K1
     builds must be one schedule."""
@@ -246,6 +262,7 @@ class K3MonoDecodeRunner:
     down_peek = False
     ug_place = False
     k1_w_ahead = False
+    k1_spread = 0  # ``KdaPreBuild.spread`` of the one-group builds
     k1_tail = MappingProxyType({})  # KdaPreBuild field -> on (``K1_KDA_TAIL_ENVS``)
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
@@ -259,6 +276,7 @@ class K3MonoDecodeRunner:
         self.down_peek = _agree_env("ATOM_MONO_K2_DOWN_PEEK", group)
         self.ug_place = _agree_env("ATOM_MONO_K2_UG_PLACE", group)
         self.k1_w_ahead = _agree_k1_w_ahead(group)
+        self.k1_spread = _agree_k1_spread(group)
         self.k1_tail = {
             name: _agree_env(env, group) for env, name in K1_KDA_TAIL_ENVS.items()
         }
@@ -462,9 +480,12 @@ class K3MonoDecodeRunner:
         zeroed, and the peers fenced, before each step's first kernel
         (``StepMailboxes.begin_step``), and holds tagged pairs only, so a
         layer's tag is all that tells its pairs from the previous layer's."""
-        # (K1's regions do not depend on the query length)
+        # (K1's regions do not depend on the query length; a one-group
+        # build's spread units add a region of their own)
         widest_k1 = max(
-            k1.scratch_bytes(key) for key in self._k1_keys(MAX_ROWS, 1).values()
+            k1.scratch_bytes(key)
+            for rows in (MAX_ROWS, TOKEN_GROUP)
+            for key in self._k1_keys(rows, 1).values()
         )
         widest_k2 = max(
             k2.scratch_bytes(key) for key in self._k2_keys(MAX_ROWS).values()
@@ -525,6 +546,7 @@ class K3MonoDecodeRunner:
                 timeline=bool(self.timelines),
                 **k1.gemv_staging(rows, self.k1_w_ahead),
                 **k1.kda_tail_at(rows, qlen, self.replay_cap, self.k1_tail),
+                spread=self.k1_spread if groups(rows) == 1 else 0,
             )
             for p in self.plans
             if p.mono
