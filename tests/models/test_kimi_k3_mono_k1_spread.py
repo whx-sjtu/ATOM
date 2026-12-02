@@ -125,7 +125,7 @@ def _built(key):
 def test_spread_builds_compile_without_spills(rows, m, tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
-    kw = dict(tokens=rows, qlen=8, nblocks=4, delta=True, state_len=10)
+    kw = {"tokens": rows, "qlen": 8, "nblocks": 4, "delta": True, "state_len": 10}
     kw.update(replay_cap=16, replay_window=8, own_qk=True, early_in=True)
     base, rb = _built(k1.KdaPreBuild(**kw))
     got, r = _built(k1.KdaPreBuild(**kw, spread=m))
