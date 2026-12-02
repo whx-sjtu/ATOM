@@ -124,14 +124,22 @@ was written).
 - ISA: with the switch off, the 8- and 16-row production builds disassemble identically to INT11's.
 - CPU tests: `tests/models/test_kimi_k3_mono_k1_wline.py` (switch off by default, one group only, the
   runner's builds at 1/2/8/16 rows compile without scratch and with the same hand-offs, lean fallback).
+  At c5bdecf9 the K1 test set (wline, spread, tail, timeline) is 70 passed
+  (`run/results/K1W/cpu-head-1202T0744`).
+- Provenance: run k1-1202T0643 ran the pre-amend tree bb5bcc9c, which also had a `w_half` knob (the
+  second group's start batch, default 4). c5bdecf9 drops the knob at 4. The arms the switch picks
+  (`wc` at 8 rows, `wp` at 16) were `w_half` = 4 builds with the same symbols and resources
+  (243 / 213 VGPRs, no scratch) as c5bdecf9's, so their times stand. Run 3 measures c5bdecf9 itself.
 
 ## 6. What remains
 
-1. TP8 full-model check (queue, 8 GPUs; not run here): stepbench B1/B2 at 64K, graphs, A-B-B-A,
-   INT11 vs INT11 + `ATOM_MONO_K1_W_LINES=1` (stack = this branch). Expect about -0.2 ms at B1.
-2. GSM8K (>= 0.90, within 0.01 of 0.971) and DSpark AL vs golden with the switch on, before it is
-   used in a sweep point (bit-identical by construction and by the 1-GPU check, but the owner gate
-   applies).
+1. TP8 full-model check (queue, 8 GPUs; not run here): stepbench K7 B1/B2 at 64K, pos mode,
+   switch off/on on this tree. Specs: `run/points/sb-k1w-off.spec`, `sb-k1w.spec` (queue them as
+   off on on off; both dry-run clean). Expect about -0.2 ms at B1.
+2. GSM8K (>= 0.90, within 0.01 of 0.971) and DSpark AL vs golden K7 4.16 with the switch on, before
+   it is used in a sweep point (bit-identical by construction and by the 1-GPU check, but the owner
+   gate applies). Spec: `run/points/gsm8k-k1w.spec` (C1 mns-2 engine, full set). The older
+   `c1-mns1-k7-k1.spec` (spread m=1, e5ae97fc) is superseded: spread measured no faster.
 3. 16 rows: the two-slab GEMV schedule (x staged twice) is the bound now; a 16-row single-slab
    variant or a deeper start batch is the next K1 item for C4 / B2.
 4. The 256-CU wave split: at most -0.7 to -1.2 us a layer (-0.05 to -0.08 ms a step) more, a seam
