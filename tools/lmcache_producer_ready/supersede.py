@@ -7,17 +7,20 @@ An ATOM native-state save stores the PAGE KV of ``[start, end)`` and one state
 image in the recurrent object group at its last chunk. Images an earlier turn
 stored at interior chunks of the same prompt chain are then superseded: a
 resume along this chain takes the deeper one, and only a request that diverges
-inside the chain (a fork, a sibling sub-agent) can still use them. LMCache's
-LRU touches only the image at a hit's end, so they age like live data while
-taking most of L1 (an image is 31 chunks of PAGE KV on Kimi-K3.1).
+inside the chain (a fork, a sibling sub-agent) can still use them. They take
+most of L1 (an image is 31 chunks of PAGE KV on Kimi-K3.1).
 
-After a successful STORE this moves the interior images of the stored chain to
-the cold end of the L1 LRU (`demote`), and an eviction round takes only those
-while any are left (`_wrap_eviction`): live PAGE KV is evicted only once no
-superseded image remains, and a fork still hits an image until then. Deleting
-them instead costs ~2.1K tokens a request on the AgentX trace in the forks
-alone (``analysis/supersede_forks.py``). Nothing is deleted here and no key
-changes: only the order in which LMCache's own eviction picks victims.
+After a successful STORE whose own image is in L1, this moves the interior
+images of the stored chain to the cold end of the L1 LRU (`demote`), and an
+eviction round takes only those while any are left (`_wrap_eviction`). Nothing
+is deleted here and no key changes: only the order in which LMCache's own
+eviction picks victims.
+
+The order holds only until the request ends: LMCache's ``end_session``
+(``modules/lookup.py``) touches every key of the request's chain in every object
+group, so its interior images become ordinary and most recent again. In effect
+an eviction round takes the interior images of the requests between their STORE
+and their end first, not every superseded image.
 """
 
 from __future__ import annotations
@@ -35,7 +38,13 @@ ENABLED_ENV = "ATOM_LMCACHE_DEMOTE_SUPERSEDED"
 TRANSFER = "lmcache.v1.multiprocess.modules.lmcache_driven_transfer"
 STATS_EVERY_S = 60.0
 
-_STATS = {"stores": 0, "demoted": 0, "evicted_demoted": 0, "rounds_trimmed": 0}
+_STATS = {
+    "stores": 0,
+    "demoted": 0,
+    "image_not_in_l1": 0,
+    "evicted_demoted": 0,
+    "rounds_trimmed": 0,
+}
 _stats_lock = threading.Lock()
 _stats_logged_at = None
 
@@ -101,10 +110,15 @@ class _Demoted:
 
         return get_eviction_actions
 
-    def demote(self, keys) -> int:
+    def demote(self, keys, deeper=()) -> int:
+        """Move `keys` to the cold end, unless an image in `deeper` (the ones
+        that supersede them) is not in L1: a STORE whose own image L1 did not
+        reserve (out of memory) leaves them the deepest images of the chain."""
         moved = 0
         with self.policy._lock:
             order = self.policy._order
+            if not all(key in order for key in deeper):
+                return -1
             for key in keys:
                 if key in order:
                     order.move_to_end(key, last=False)
@@ -134,18 +148,18 @@ def _demoted_for(storage_manager):
     return found
 
 
-def interior_image_keys(module, key, instance_id) -> list:
-    """This worker's recurrent-group keys at the chunks before `key`'s last."""
+def chain_image_keys(module, key, instance_id) -> tuple[list, list]:
+    """This worker's recurrent-group keys of `key`'s chain: (those at the chunks
+    before its last, those at its last chunk)."""
     entry = module.get_and_touch_context_entry(instance_id)
     if entry is None:
-        return []
+        return [], []
     groups = entry.cache_context.kv_layer_groups_manager.object_groups
     recurrent = [i for i, group in enumerate(groups) if group.recurrent]
-    end = key.end - module._ctx.chunk_size
-    if not recurrent or end <= 0:
-        return []
-    interior = dataclasses.replace(key, start=0, end=end)
-    return [k for row in module._ctx.resolve_obj_keys(interior, recurrent) for k in row]
+    if not recurrent or key.end <= 0:
+        return [], []
+    rows = module._ctx.resolve_obj_keys(dataclasses.replace(key, start=0), recurrent)
+    return [k for row in rows for k in row[:-1]], [row[-1] for row in rows if row]
 
 
 def _wrap_store(original):
@@ -159,8 +173,14 @@ def _wrap_store(original):
                 bound = signature.bind(self, *args, **kwargs).arguments
                 demoted = _demoted_for(self._ctx.storage_manager)
                 if demoted is not None:
-                    keys = interior_image_keys(self, bound["key"], bound["instance_id"])
-                    _count(stores=1, demoted=demoted.demote(keys))
+                    interior, last = chain_image_keys(
+                        self, bound["key"], bound["instance_id"]
+                    )
+                    moved = demoted.demote(interior, deeper=last)
+                    if moved < 0:
+                        _count(stores=1, image_not_in_l1=1)
+                    else:
+                        _count(stores=1, demoted=moved)
         except Exception:  # noqa: BLE001 - an ordering hint must never fail a STORE
             _logger().exception("superseded images: demotion failed")
         return result

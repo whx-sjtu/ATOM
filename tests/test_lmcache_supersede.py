@@ -115,6 +115,27 @@ def test_store_demotes_interior_images_of_the_chain_only():
     assert module._ctx.storage_manager._atom_demoted.keys == {(1, 1)}
 
 
+def test_store_whose_image_l1_did_not_reserve_demotes_nothing():
+    lru = _LRU()
+    # the chain's image at chunk 1 is in L1; the store's own image at chunk 2 is not
+    _fill(lru, [(0, 0), (1, 1), (0, 1), (0, 2)])
+    module = _Module(lru)
+    assert _store(module, 3) == (b"event", True)
+    assert list(lru._order) == [(0, 0), (1, 1), (0, 1), (0, 2)]
+    assert not module._ctx.storage_manager._atom_demoted.keys
+
+
+def test_end_session_touch_makes_the_chain_ordinary_again():
+    lru = _LRU()
+    _fill(lru, [("dead", 0), (1, 1), (1, 2)])
+    demoted = supersede._Demoted(lru)
+    demoted.demote([(1, 1)], deeper=[(1, 2)])
+    lru.on_keys_touched([(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)])
+    assert not demoted.keys
+    (action,) = lru.get_eviction_actions(0.3)
+    assert action.keys == [("dead", 0)]
+
+
 def test_failed_store_demotes_nothing():
     lru = _LRU()
     _fill(lru, [(0, 0), (1, 0)])

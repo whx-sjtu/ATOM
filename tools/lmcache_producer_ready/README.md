@@ -74,11 +74,13 @@ unready event's destructor blocked anyway.
 
 The same `sitecustomize` also orders the server's L1 LRU (on unless
 `ATOM_LMCACHE_DEMOTE_SUPERSEDED=0`, independent of the gate): after a
-successful STORE of a native-state save, the state images earlier turns stored
-at interior chunks of the same prompt chain move to the cold end, and an
-eviction round takes only those while any are left. Nothing is deleted, so a
-request that forks inside the chain still hits them until then. The server logs
-`superseded-image demotion installed` once and `superseded images: {...}`
-(`stores`, `demoted`, `evicted_demoted`, `rounds_trimmed`) at most once a
-minute. Only LMCache's LRU L1 policy; any other policy logs a warning and is
-left alone.
+successful STORE of a native-state save whose own image is in L1, the state
+images earlier turns stored at interior chunks of the same prompt chain move to
+the cold end, and an eviction round takes only those while any are left. Nothing
+is deleted, so a request that forks inside the chain still hits them until then.
+The order lasts until the request ends: LMCache's `end_session` touches every
+key of the chain, so the images are ordinary and most recent again. The server
+logs `superseded-image demotion installed` once and `superseded images: {...}`
+(`stores`, `demoted`, `image_not_in_l1`, `evicted_demoted`, `rounds_trimmed`) at
+most once a minute. Only LMCache's LRU L1 policy; any other policy logs a
+warning and is left alone.
