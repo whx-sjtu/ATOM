@@ -1642,6 +1642,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD": lambda: (
         os.getenv("ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD", "1") == "1"
     ),
+    # Decode steps of at least this many rows run the Kimi latent MoE tail with
+    # the latent up split over K: the routed latent is all-reduced alone, each
+    # rank projects its 1/TP of the normed latent's columns on top of its shared
+    # partial, and a second BF16 all-reduce sums them. Not bit-identical
+    # (reduction order). 0 keeps the replicated latent up.
+    "ATOM_KIMI_K3_LATENT_KSPLIT_MIN_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_K3_LATENT_KSPLIT_MIN_TOKENS", "160")
+    ),
     # Eager prefill: drop the device row count from aiter's fused_moe when the
     # host already knows every row is real (`_fused_moe_row_count`). Same
     # outputs. On by default; 0 always passes the count.

@@ -131,6 +131,15 @@ def _log_latent_rows_unmerged():
 
 
 @lru_cache(maxsize=1)
+def _log_latent_ksplit(floor: int):
+    logging.getLogger("atom").info(
+        "Kimi-K3 latent MoE: decode steps of >= %d rows project the latent up "
+        "over this rank's K slice (latent and routed+shared BF16 all-reduces)",
+        floor,
+    )
+
+
+@lru_cache(maxsize=1)
 def _log_row_tail_in_token_graphs(floor: int):
     logging.getLogger("atom").info(
         "Kimi-K3 prefill token graphs of at least %d rows record the "
@@ -1234,6 +1243,12 @@ class KimiSparseMoeBlock(nn.Module):
             router_logits,
             out=partials[:latent_numel].view_as(routed_input),
         )
+        if not columns_only and self._takes_latent_ksplit(routed_input.shape[0]):
+            return self._latent_ksplit_tail(
+                partials[:latent_numel].view_as(routed_input),
+                gate_up,
+                partials[latent_numel:].view_as(hidden_states),
+            )
         self.shared_experts.act_and_down_proj(
             gate_up, out=partials[latent_numel:].view_as(hidden_states)
         )
@@ -1243,6 +1258,49 @@ class KimiSparseMoeBlock(nn.Module):
             reduced[latent_numel:].view_as(hidden_states),
             columns_only=columns_only,
         )
+
+    def _takes_latent_ksplit(self, rows: int) -> bool:
+        """A decode step of at least ATOM_KIMI_K3_LATENT_KSPLIT_MIN_TOKENS rows
+        with a BF16 latent up over a plain routed norm (`_latent_ksplit_tail`)."""
+        floor = envs.ATOM_KIMI_K3_LATENT_KSPLIT_MIN_TOKENS
+        if floor <= 0 or rows < floor:
+            return False
+        ctx = get_forward_context().context
+        weight = self.routed_expert_up_proj.weight
+        return (
+            ctx is not None
+            and not ctx.is_prefill
+            and self.routed_expert_norm is not None
+            and not self.fuse_routed_norm_quant
+            and not self.fuse_routed_triton_mxfp4_quant
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.shape[1] % self.tp_size == 0
+        )
+
+    def _latent_ksplit_tail(
+        self, latent: torch.Tensor, gate_up: torch.Tensor, shared: torch.Tensor
+    ) -> tuple[torch.Tensor, None]:
+        """The routed + shared sum with the latent up over this rank's K slice.
+
+        The routed RMSNorm needs whole latent rows, so the routed latent alone
+        is all-reduced and normed on every rank; each rank multiplies its 1/TP
+        of the normed columns by the same columns of the latent up weight, on
+        top of its shared partial (one FP32 accumulation, one BF16 rounding),
+        and a second BF16 all-reduce sums the ranks. Same bytes on the wire as
+        the one [latent | shared] reduction, one more collective, 1/TP of the
+        replicated GEMM. Reduction order and roundings differ from the
+        replicated tail: not bit-identical."""
+        _log_latent_ksplit(envs.ATOM_KIMI_K3_LATENT_KSPLIT_MIN_TOKENS)
+        self.shared_experts.act_and_down_proj(gate_up, out=shared)
+        normed = self.routed_expert_norm(tensor_model_parallel_all_reduce(latent))
+        k = normed.shape[1] // self.tp_size
+        rank = get_tensor_model_parallel_rank()
+        cols = slice(rank * k, (rank + 1) * k)
+        # Strided views, no weight copy: hipBLASLt takes the row stride as ld.
+        weight = self.routed_expert_up_proj.weight[:, cols]
+        partial = torch.addmm(shared, normed[:, cols], weight.t())
+        return tensor_model_parallel_all_reduce(partial), None
 
     def _column_tail_producer_supported(self) -> bool:
         """Whether the settled producer can emit columns, independent of a step."""
