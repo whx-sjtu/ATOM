@@ -69,3 +69,16 @@ unready event's destructor blocked anyway.
 * Copy kernels with no dependency on later ATOM work can still share CUs with a
   mono kernel; they only delay it (`tools/mono_mailbox_copy_repro.md`,
   `ATOM_MONO_POLL_SLEEP_UNITS`).
+
+## Superseded state images (`supersede.py`)
+
+The same `sitecustomize` also orders the server's L1 LRU (on unless
+`ATOM_LMCACHE_DEMOTE_SUPERSEDED=0`, independent of the gate): after a
+successful STORE of a native-state save, the state images earlier turns stored
+at interior chunks of the same prompt chain move to the cold end, and an
+eviction round takes only those while any are left. Nothing is deleted, so a
+request that forks inside the chain still hits them until then. The server logs
+`superseded-image demotion installed` once and `superseded images: {...}`
+(`stores`, `demoted`, `evicted_demoted`, `rounds_trimmed`) at most once a
+minute. Only LMCache's LRU L1 policy; any other policy logs a warning and is
+left alone.
