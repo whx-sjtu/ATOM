@@ -113,20 +113,24 @@ class _Demoted:
         return moved
 
 
+_install_lock = threading.Lock()
+
+
 def _demoted_for(storage_manager):
     """The `_Demoted` of the L1 LRU policy, or None for any other policy."""
-    found = getattr(storage_manager, "_atom_demoted", False)
-    if found is False:
-        found = None
-        listeners = getattr(storage_manager._l1_manager, "_registered_listeners", ())
-        for listener in listeners:
-            policy = getattr(listener, "policy", None)
-            if hasattr(policy, "_order") and hasattr(policy, "_lock"):
-                found = _Demoted(policy)
-                break
-        if found is None:
-            _logger().warning("superseded images: L1 policy is not LRU; not demoting")
-        storage_manager._atom_demoted = found
+    with _install_lock:  # STOREs arrive on several worker threads
+        found = getattr(storage_manager, "_atom_demoted", False)
+        if found is False:
+            found = None
+            l1 = storage_manager._l1_manager
+            for listener in getattr(l1, "_registered_listeners", ()):
+                policy = getattr(listener, "policy", None)
+                if hasattr(policy, "_order") and hasattr(policy, "_lock"):
+                    found = _Demoted(policy)
+                    break
+            if found is None:
+                _logger().warning("superseded images: L1 is not LRU; not demoting")
+            storage_manager._atom_demoted = found
     return found
 
 
