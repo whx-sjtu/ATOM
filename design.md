@@ -79,7 +79,8 @@ cache policy, or which lanes fetch which bytes, changes.
 
 k1_bench (`run/k1w/k1_bench.py`, from LOWB k1t0): K7 geometry, the 68 KDA layers, production keys
 (tail switches on), each arm one HIP graph, 8 windows alternating the arm order (A-B-B-A), 10 replays a
-window; median step, difference vs prod per window, MAD-based SE. Run `run/results/K1W/k1-1202T0643`.
+window; median step, difference vs prod per window, MAD-based SE, [min, max] of the 8 window
+differences (not a confidence interval). Run `run/results/K1W/k1-1202T0643`.
 
 | rows | arm | K1 us/step | vs prod | per layer |
 |---|---|---:|---:|---:|
@@ -111,7 +112,9 @@ available without a seam rewrite.
 
 Not measured yet: 1 and 2 rows (plain decode; the switch takes the cached build there too) and spread
 on top of whole lines. Both are in run 3 (`run/results/K1W/k1-1202T0739`, queued on node 004 when this
-was written).
+was written). Not timed at all: the other one-group widths the switch changes, cached at 5 / 6 / 7 / 10
+rows and paired at 12 / 14 / 15 (K4-K6 at B1-B3). They compile without scratch (below), but their
+speed is unmeasured: time them before the switch goes into a K4-K6 point.
 
 ## 5. Bit-exactness evidence
 
@@ -125,7 +128,11 @@ was written).
 - CPU tests: `tests/models/test_kimi_k3_mono_k1_wline.py` (switch off by default, one group only, the
   runner's builds at 1/2/8/16 rows compile without scratch and with the same hand-offs, lean fallback).
   At c5bdecf9 the K1 test set (wline, spread, tail, timeline) is 70 passed
-  (`run/results/K1W/cpu-head-1202T0744`).
+  (`run/results/K1W/cpu-head-1202T0744`; again at b4650fe7 in `review-1202T0752`, ruff and black
+  clean on the changed files). The runner's keys with the switch on (production tail switches,
+  ReplaySSM off; 1/2/8/16 rows with it in the test) at every one-group width
+  of K4-K7 (1, 2, 5, 6, 7, 8, 10 cached; 12, 14, 15, 16 paired) compile with no scratch and no spill
+  (`review-1202T0752/widths.jsonl`).
 - Provenance: run k1-1202T0643 ran the pre-amend tree bb5bcc9c, which also had a `w_half` knob (the
   second group's start batch, default 4). c5bdecf9 drops the knob at 4. The arms the switch picks
   (`wc` at 8 rows, `wp` at 16) were `w_half` = 4 builds with the same symbols and resources
@@ -136,9 +143,11 @@ was written).
 1. TP8 full-model check (queue, 8 GPUs; not run here): stepbench K7 B1/B2 at 64K, pos mode,
    switch off/on on this tree. Specs: `run/points/sb-k1w-off.spec`, `sb-k1w.spec` (queue them as
    off on on off; both dry-run clean). Expect about -0.2 ms at B1.
-2. GSM8K (>= 0.90, within 0.01 of 0.971) and DSpark AL vs golden K7 4.16 with the switch on, before
-   it is used in a sweep point (bit-identical by construction and by the 1-GPU check, but the owner
-   gate applies). Spec: `run/points/gsm8k-k1w.spec` (C1 mns-2 engine, full set). The older
+2. GSM8K (>= 0.90, within 0.01 of 0.971) and DSpark AL with the switch on, before it is used in a
+   sweep point (bit-identical by construction and by the 1-GPU check, but the owner gate applies).
+   Specs: `run/points/gsm8k-k1w.spec` and its paired control `gsm8k-k1w-off.spec` (C1 mns-2 engine,
+   full set, same node). Judge AL against the control, not the golden K7 4.16: GSM8K's natural AL is
+   far above the AgentX golden table (INT11 K5 GSM8K 5.1 against 3.81). The older
    `c1-mns1-k7-k1.spec` (spread m=1, e5ae97fc) is superseded: spread measured no faster.
 3. 16 rows: the two-slab GEMV schedule (x staged twice) is the bound now; a 16-row single-slab
    variant or a deeper start batch is the next K1 item for C4 / B2.
