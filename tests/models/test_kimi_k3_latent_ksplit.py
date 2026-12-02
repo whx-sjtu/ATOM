@@ -112,4 +112,3 @@ def test_split_op_hands_back_sum_and_zeros(ksplit, modules, monkeypatch):
     want, none = block.moe.split_moe_forward(_x(256))
     assert none is None and not second.any()
     torch.testing.assert_close(first, want, rtol=0, atol=0)
-
