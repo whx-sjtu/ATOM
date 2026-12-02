@@ -157,8 +157,11 @@ def _lean_k1(key: k1.KdaPreBuild) -> k1.KdaPreBuild | None:
     at one already x a unit less ahead (``x_ahead``: K4's 7 and 9 batches
     spilled at four). One with its weights two units ahead
     (``ATOM_MONO_K1_W_AHEAD``) falls back to the staging it replaced, one
-    whose weights are spread (``ATOM_MONO_K1_SPREAD``) to its own CTAs'. The
-    same sums either way."""
+    whose weights are spread (``ATOM_MONO_K1_SPREAD``) to its own CTAs', one
+    loading whole lines (``ATOM_MONO_K1_W_LINES``) to a slab a load. The same
+    sums either way."""
+    if key.w_paired:
+        return replace(key, w_paired=False)
     if key.spread:
         return replace(key, spread=0)
     if key.w_ahead > 1:
@@ -264,6 +267,7 @@ class K3MonoDecodeRunner:
     k1_w_ahead = False
     k1_spread = 0  # ``KdaPreBuild.spread`` of the one-group builds
     k1_tail = MappingProxyType({})  # KdaPreBuild field -> on (``K1_KDA_TAIL_ENVS``)
+    k1_w_lines = False  # ``kda.w_line_at``'s switch
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
     timelines = MappingProxyType(
@@ -277,6 +281,7 @@ class K3MonoDecodeRunner:
         self.ug_place = _agree_env("ATOM_MONO_K2_UG_PLACE", group)
         self.k1_w_ahead = _agree_k1_w_ahead(group)
         self.k1_spread = _agree_k1_spread(group)
+        self.k1_w_lines = _agree_env("ATOM_MONO_K1_W_LINES", group)
         self.k1_tail = {
             name: _agree_env(env, group) for env, name in K1_KDA_TAIL_ENVS.items()
         }
@@ -547,6 +552,7 @@ class K3MonoDecodeRunner:
                 **k1.gemv_staging(rows, self.k1_w_ahead),
                 **k1.kda_tail_at(rows, qlen, self.replay_cap, self.k1_tail),
                 spread=self.k1_spread if groups(rows) == 1 else 0,
+                **k1.w_line_at(rows, self.k1_w_lines),
             )
             for p in self.plans
             if p.mono

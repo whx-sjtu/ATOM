@@ -50,6 +50,7 @@ from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
 from atom.mono.device.ops import (
     CM_DEV,
+    CM_NT,
     bf_hi,
     bf_lo,
     butterflies,
@@ -357,9 +358,30 @@ class KdaPreBuild:
     # done -- and handed back unreduced (``gemv_spread``), so all 256 CUs
     # stream the in_proj weight. Every sum and its order kept. 0 off
     spread: int = field(default=0, metadata={"sym": "sp"})
+    # One token group: the GEMV's weight loads as whole 128 B lines. A slab a
+    # load (16 rows x 64 B) reads half of each line, and nontemporal, the
+    # line's other half comes from memory again a load later. ``w_cached``:
+    # no NT, the other half from L2; ``w_paired``: two slabs of 8 rows a load
+    # (``gemv.chunk_ops`` paired, a lane ^ 8 swap and a select before the
+    # MFMAs; it spills a single-slab build). The same operands into the same
+    # MFMAs either way. Which a width takes: ``w_line_at``
+    w_paired: bool = field(default=False, metadata={"sym": "wp"})
+    w_cached: bool = field(default=False, metadata={"sym": "wc"})
 
 
 KDA_TAIL = ("own_qk", "early_in", "cs_late")
+
+
+def w_line_at(tokens: int, on: bool) -> dict:
+    """``ATOM_MONO_K1_W_LINES``' fields of a ``tokens``-row build: at one
+    token group, a build that stages x in one slab cached (its pairs would
+    spill), one in more slabs paired -- each the faster at 8 / 16 rows on
+    one MI355X (k1_bench, 68 layers: -2.9 / -0.5 us a layer; cached at 16
+    rows +0.4, paired at 8 spills). Nothing past one group, or off."""
+    if not on or groups(tokens) > 1:
+        return {}
+    return {"w_cached": True} if len(slab_plan(tokens)) == 1 else {"w_paired": True}
+
 
 # ``KdaPreBuild.ablate``: a path compiled away, its cost read off the time left
 ABLATE_KDA = 1  # no KDA tasks: the launch ends with the GEMV
@@ -374,6 +396,8 @@ _UNNAMED_DEFAULT = {
     "w_ahead": 1,
     **{f: False for f in KDA_TAIL},
     "spread": 0,
+    "w_paired": False,
+    "w_cached": False,
 }
 
 
@@ -712,13 +736,15 @@ def stage_mix(c, task):
 
 
 # ---------------------------------------------------------------- gemv CTAs
-def gemv_loads(c, rg, chunks, paired: bool = False):
+def gemv_loads(c, rg, chunks, paired: bool | None = None):
     """This wave's weight operands of rows 16 rg .. for its K chunks ``chunks``
     (indices into wave, wave + 8, ..), ``gemv.chunk_ops``' each. ``rg`` past
-    the last group loads the last group. ``paired`` (whole 128 B lines a load)
-    from ``gemv_groups`` only: the one-group path, at the VGPR edge, spills
-    with it."""
+    the last group loads the last group. ``paired`` (whole 128 B lines a load):
+    ``gemv_groups`` always, the one-group path at ``KdaPreBuild.w_paired``;
+    nontemporal unless ``w_cached``."""
     lane, wave = c["lane"], c["wave"]
+    if paired is None:
+        paired = c["w_paired"]
     # bounded: the last task's rows past ``FUSED`` are not in the weight,
     # and a buffer load past num_records returns zero
     if const_expr(c["ablate"] & ABLATE_WEIGHTS):
@@ -730,8 +756,9 @@ def gemv_loads(c, rg, chunks, paired: bool = False):
         nbytes = fx.Int64(uniform(c["wlive"].select(fx.Int32(nbytes), fx.Int32(0))))
     r_w = rsrc(c["args"]["w_in"], nbytes)
     row0 = fx.min(rg, GEMV_TASKS - 1) * ROWS
+    cm = 0 if c["w_cached"] else CM_NT
     return [
-        gemv.chunk_ops(r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired)
+        gemv.chunk_ops(r_w, row0, HIDDEN, (wave + WAVES * i) * KCH, lane, paired, cm)
         for i in chunks
     ]
 
@@ -2057,6 +2084,7 @@ def build(key: KdaPreBuild):
     red1_words = key.spread * 64 * 4
     assert (xl_words + red1_words) * 4 + LDS_FIXED <= LDS_LIMIT, "x staging exceeds LDS"
     assert not key.spread or G == 1, "spread: one token group"
+    assert G == 1 or not (key.w_paired or key.w_cached), "w_paired / w_cached: 1 group"
 
     if key.spread:
 
@@ -2185,6 +2213,8 @@ def build(key: KdaPreBuild):
             "x_ahead": key.x_ahead,
             "ablate": key.ablate,
             "w_ahead": key.w_ahead,
+            "w_paired": key.w_paired,
+            "w_cached": key.w_cached,
             "vloc": kl.vloc.ptr,
             "ol": kl.ol.ptr,
             "onl": kl.onl.ptr,
