@@ -683,3 +683,8 @@ def test_inline_earlier_step_save_goes_out_after_enqueue_with_pre_forward_fence(
     worker.start_load_kv(_meta(_save(6, after_forward=False)))
     worker.get_finished()
     assert _submitted(adapter)[1] == ("atom-offload-dp0:6", "fence1")
+    # an adapter that records its own fence keeps the pre-forward submit
+    monkeypatch.setattr(type(adapter), "ACCEPTS_RECORDED_PRODUCER_EVENTS", False)
+    adapter._producer_events = object()
+    worker.start_load_kv(_meta(_save(7, after_forward=False)))
+    assert len(adapter.saves) == 3

@@ -411,7 +411,13 @@ class LMCacheMPConnector(KVConnectorBase):
                 event = self._producer_fence()
             if load:
                 self._dispatch(self._submit_load, req, event)
-            if save and self._transfer is None and envs.OFFLOAD_MP_SAVE_AFTER_ENQUEUE:
+            if (
+                save
+                and self._transfer is None
+                and envs.OFFLOAD_MP_SAVE_AFTER_ENQUEUE
+                # It would record its own fence at submission: behind the forward.
+                and not _records_its_own_events(self._adapter)
+            ):
                 self._enqueued_saves.append((req, event))
             elif save:
                 self._dispatch(self._submit_save, req, event)
