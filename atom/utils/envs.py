@@ -1189,6 +1189,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_VERIFY_ONE_BROADCAST": lambda: _flag_env(
         "ATOM_SPEC_VERIFY_ONE_BROADCAST", "1"
     ),
+    # Record the LM head (GEMM + TP all-gather) inside each decode graph at
+    # TP > 1 too, as TP 1 always does: the same kernels on the same inputs,
+    # minus their eager launches between the target graph and the verify.
+    # Read at capture. Off by default.
+    "ATOM_LOGITS_IN_GRAPH": lambda: _flag_env("ATOM_LOGITS_IN_GRAPH", "0"),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,

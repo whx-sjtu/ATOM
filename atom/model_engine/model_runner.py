@@ -4382,7 +4382,7 @@ class ModelRunner:
                 "TBO decode has no token graph: under TR_HYBRID a decode step "
                 "split into microbatches runs eagerly."
             )
-        logits_in_graph = self.world_size == 1
+        logits_in_graph = self.world_size == 1 or envs.ATOM_LOGITS_IN_GRAPH
 
         # start capture profiler
         self.start_capture_profiler()
