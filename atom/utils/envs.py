@@ -1740,6 +1740,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_O_PROJ_PADDED_OUT": lambda: (
         os.getenv("ATOM_KIMI_K3_O_PROJ_PADDED_OUT", "1") == "1"
     ),
+    # On an eager row-sharded step that takes ..._ROW_SHARD_SIDE_RS, a KDA
+    # layer's o_proj runs as this many GEMMs over slices of its output columns,
+    # and each slice is reduce-scattered on the side stream while the next one
+    # computes, instead of one GEMM then one reduce-scatter on the main stream.
+    # Same products and BF16 wire; the GEMM kernel for the narrower N and the
+    # NCCL summation order per element may differ, so not bit-identical.
+    # 1 (default) is off.
+    "ATOM_KIMI_K3_O_PROJ_RS_CHUNKS": lambda: int(
+        os.getenv("ATOM_KIMI_K3_O_PROJ_RS_CHUNKS", "1")
+    ),
     # On a row-sharded step with pad rows, the rank whose rows run past the
     # step's end (the last) mixes the MoE input of its real rows only, reading
     # its prefix and bank rows in place, into buffers of its row count whose

@@ -2433,3 +2433,89 @@ def test_mega_prefill_needs_the_merged_front(logged, monkeypatch):
     for (want, want_log), (out, log) in zip(base, logged(forward)):
         assert log == want_log
         assert all(torch.equal(a, b) for a, b in zip(out, want))
+
+
+class _ChunkOProj(_OProj):
+    """`_OProj` with `make_row_view`: a view computes output columns
+    [start, start + length) of the same product."""
+
+    def make_row_view(self, start, length):
+        whole = self
+
+        class View:
+            output_size = length
+
+            def __call__(self, x, x_scale=None):
+                whole.calls.append(("view", start, length))
+                return (whole.attn.share * x).to(x.dtype)[:, start : start + length]
+
+        return View()
+
+
+class _ChunkAttention(_PaddedAttention):
+    side_rs_rows = None  # as on KimiKDAAttention
+    side_rs_stream = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__()
+        self.o_proj = _ChunkOProj(self)
+
+
+def test_o_proj_rs_chunks_is_off_unless_set(monkeypatch):
+    monkeypatch.delenv("ATOM_KIMI_K3_O_PROJ_RS_CHUNKS", raising=False)
+    assert kimi.envs.ATOM_KIMI_K3_O_PROJ_RS_CHUNKS == 1
+    for layer in _layers(4, _ChunkAttention):
+        assert layer.self_attn.side_rs_rows is None
+
+
+@pytest.mark.parametrize("tokens", [13, 16])
+def test_o_proj_side_rs_chunks_keep_the_row_tail(
+    logged, side, monkeypatch, o_proj_slot, tokens
+):
+    """Under ATOM_KIMI_K3_O_PROJ_RS_CHUNKS=2 a KDA o_proj runs as two column
+    GEMMs, each reduce-scattered on the side stream; the row tail takes the
+    concatenated rows in place of its own reduce-scatter. Same sums."""
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4")
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", str(tokens))
+    monkeypatch.setenv("ATOM_KIMI_K3_O_PROJ_RS_CHUNKS", "2")
+    monkeypatch.setattr(kimi, "_O_PROJ_RS", _RankSlot())
+    layers = _layers(5, _ChunkAttention)
+    wired = [layer.self_attn.side_rs_rows for layer in layers]
+    assert all(w is not None for w in wired)
+    inputs = _inputs(tokens)
+
+    def forward(rank):
+        out = layers[rank](None, *(x.clone() for x in inputs))
+        return out, list(layers[rank].self_attn.o_proj.calls), len(kimi._O_PROJ_RS)
+
+    for layer in layers:
+        layer.self_attn.side_rs_rows = None
+    base = logged(forward)
+    for layer, w in zip(layers, wired):
+        layer.self_attn.o_proj.calls.clear()
+        layer.self_attn.side_rs_rows = w
+    got = logged(forward)
+    rows = -(-tokens // WORLD) * WORLD
+    half = HIDDEN // 2
+    for (want, want_log), (have, log) in zip(base, got):
+        (want_out, want_calls, _), (out, calls, left) = want, have
+        assert all(map(torch.equal, _bits(out), _bits(want_out)))
+        assert want_calls == [False]
+        assert calls == [("view", 0, half), ("view", half, half)]
+        assert left == 0
+        # The attention's reduce-scatters: two side ones before the tail's mix.
+        names = [name for name, _ in log]
+        assert names[names.index("attention") + 1 :][:4] == [
+            "side_stream",
+            "pynccl_reduce_scatter",
+            "side_stream",
+            "pynccl_reduce_scatter",
+        ]
+        assert ("pynccl_reduce_scatter", rows) in log
+
+        def n_rs(events):
+            return sum(name.endswith("reduce_scatter") for name, _ in events)
+
+        assert n_rs(log) == n_rs(want_log) + 1

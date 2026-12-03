@@ -188,6 +188,15 @@ def _log_row_tail_side_rs():
     )
 
 
+@lru_cache(maxsize=1)
+def _log_o_proj_side_rs(chunks: int):
+    logging.getLogger("atom").info(
+        "Kimi-K3 row tail: KDA o_proj in %d column slices, each reduce-scattered "
+        "on the side stream beside the next",
+        chunks,
+    )
+
+
 @lru_cache(maxsize=2)
 def _log_o_proj_rows(taken: bool):
     if taken:
@@ -897,6 +906,22 @@ class KimiSparseMoeBlock(nn.Module):
         tail's own gate is step-wide, so on such a step every row tail does
         the same and every bank read is of this rank's rows."""
         return self.resident_rows and self.takes_row_tail(num_tokens)
+
+    def side_rs_rows(self, num_tokens: int):
+        """This step's rows when its row tail runs eagerly and reduces on the
+        side stream (`rows.side_rs`), else None: where a KDA o_proj may
+        reduce-scatter its column slices beside its next one
+        (ATOM_KIMI_K3_O_PROJ_RS_CHUNKS). Token-graph steps keep o_proj whole."""
+        ctx = get_forward_context()
+        if (
+            ctx.in_hipgraph
+            or ctx.tr_graph is not None
+            or torch.cuda.is_current_stream_capturing()
+            or not self.takes_row_tail(num_tokens)
+        ):
+            return None
+        rows = self.row_shards(num_tokens)
+        return rows if rows.side_rs else None
 
     def padded_out_rows(self, num_tokens: int):
         """This step's rows when its row tail runs eagerly and has pad rows,
@@ -1973,6 +1998,11 @@ def _o_proj_into_rows(
     rows_of = attn.padded_out_rows
     # The KDA mixer's own calls: no x_scale keyword for a bf16 input.
     scale = {} if x_scale is None else {"x_scale": x_scale}
+    side_rows = getattr(attn, "side_rs_rows", None)
+    if side_rows is not None and x.dim() == 2:
+        rows = side_rows(x.shape[0])
+        if rows is not None:
+            return _o_proj_side_scattered(attn, x, scale, rows)
     if (
         rows_of is not None
         and x.dim() == 2
@@ -1997,6 +2027,51 @@ def _o_proj_into_rows(
             _O_PROJ_ROWS.clear()
             return y
     return o_proj(x, **scale)
+
+
+# ATOM_KIMI_K3_O_PROJ_RS_CHUNKS: (the `[T, H]` stand-in `_o_proj_side_scattered`
+# returned, the callables that wait for each column slice's reduce-scatter).
+# One slot; the row tail of the same layer takes it (`_o_proj_scattered_rows`).
+_O_PROJ_RS: list = []
+
+
+def _o_proj_side_scattered(attn, x, scale, rows) -> torch.Tensor:
+    """o_proj as `chunks` GEMMs over slices of its output columns, each slice
+    reduce-scattered on the side stream while the next computes. Returns an
+    unwritten `[T, H]` stand-in for the partial and registers the pending
+    rows; only the row tail reads them (`_o_proj_scattered_rows`)."""
+    o_proj = attn.o_proj
+    chunks = envs.ATOM_KIMI_K3_O_PROJ_RS_CHUNKS
+    width = o_proj.output_size // chunks
+    # A shuffled weight's 16-row alignment is make_row_view's own check.
+    assert width * chunks == o_proj.output_size, (
+        f"ATOM_KIMI_K3_O_PROJ_RS_CHUNKS={chunks} must divide o_proj's "
+        f"{o_proj.output_size} columns"
+    )
+    waits = [
+        rows.scatter_side(
+            o_proj.make_row_view(i * width, width)(x, **scale), attn.side_rs_stream
+        )
+        for i in range(chunks)
+    ]
+    stand_in = x.new_empty((x.shape[0], o_proj.output_size), dtype=torch.bfloat16)
+    _O_PROJ_RS[:] = [(stand_in, waits)]
+    _log_o_proj_side_rs(chunks)
+    return stand_in
+
+
+def _o_proj_scattered_rows(rows, attn_partial: torch.Tensor) -> torch.Tensor:
+    """This rank's summed rows of o_proj's partial: the side reduce-scatters
+    `_o_proj_side_scattered` registered, or the reduce-scatter of
+    `attn_partial`. A registered stand-in of `attn_partial`'s shape is taken
+    even if it is a copy: its values are never the partial's."""
+    if _O_PROJ_RS:
+        stand_in, waits = _O_PROJ_RS.pop()
+        assert (
+            stand_in.shape == attn_partial.shape
+        ), "o_proj side reduce-scatter registered for another step"
+        return torch.cat([wait() for wait in waits], dim=-1)
+    return rows.scatter(_take_o_proj_rows(attn_partial))
 
 
 def _take_o_proj_rows(x: torch.Tensor) -> torch.Tensor:
@@ -2188,6 +2263,9 @@ def _state_write_index(kda_metadata, state_indices: torch.Tensor) -> torch.Tenso
 class KimiKDAAttention(nn.Module):
     # Set by the decoder layer under ATOM_KIMI_K3_O_PROJ_PADDED_OUT.
     padded_out_rows = None
+    # Set by the decoder layer under ATOM_KIMI_K3_O_PROJ_RS_CHUNKS.
+    side_rs_rows = None
+    side_rs_stream = None
 
     @property
     def mamba_type(self) -> str:
@@ -3452,6 +3530,13 @@ class KimiDecoderLayer(nn.Module):
                 self.self_attn.padded_out_rows = self.block_sparse_moe.padded_out_rows
                 if not self.is_linear_attn:
                     self.self_attn.o_proj_layer_name = prefix
+            if self.is_linear_attn and envs.ATOM_KIMI_K3_O_PROJ_RS_CHUNKS > 1:
+                self.self_attn.side_rs_rows = self.block_sparse_moe.side_rs_rows
+                self.self_attn.side_rs_stream = (
+                    self.block_sparse_moe.alt_stream
+                    if envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_ON_ALT
+                    else None
+                )
         # Fuse the activation quant into input_layernorm when the attention input
         # projection(s) run with a fusable quant scheme (self_attn decides and
         # exposes the flag + representative prefix). The normed output then flows
@@ -3615,6 +3700,7 @@ class KimiDecoderLayer(nn.Module):
         """
         moe = self.block_sparse_moe
         if not moe.takes_row_tail(attn_partial.shape[0]):
+            assert not _O_PROJ_RS, "o_proj side reduce-scatter left untaken"
             attn_out = tensor_model_parallel_all_reduce(attn_partial)
             return self._mlp(attn_out, prefix_sum, block_residual)
         rows = moe.row_shards(attn_partial.shape[0])
@@ -3680,12 +3766,12 @@ class KimiDecoderLayer(nn.Module):
             return site(
                 None if prefix_sum is None else rows.shard(prefix_sum),
                 None if window is None else rows.shard(window),
-                rows.scatter(_take_o_proj_rows(attn_partial)),
+                _o_proj_scattered_rows(rows, attn_partial),
             )
         from atom.model_ops.kimi_k3 import apply_attn_res_into
 
         _log_row_tail_owned_mix()
-        attn_rows = rows.scatter(_take_o_proj_rows(attn_partial))
+        attn_rows = _o_proj_scattered_rows(rows, attn_partial)
         if site.score_weight is None:  # loader hook did not run (plugin hosts)
             site.process_weights_after_loading()
         hidden_rows = attn_rows.new_empty(attn_rows.shape)
