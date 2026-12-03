@@ -795,55 +795,136 @@ def stage_route(c, t):
             bias = [ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
             got = c["poll"](specs, batch)
         stamp(c["tl_on"], c["tls"], c["tid"], 14)
-        keys, sigs = [], []
-        for i in range_constexpr(per):
-            if const_expr(parts):
-                lg = fx.ptr_load(red + (R_LOGIT + lane + 64 * i))
-            else:
-                lg = f32_of(got[i][0])
-            sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
-            sc = sg + bias[i]
-            # a NaN logit (a warmup's garbage row) ranks last
-            # x == x is false only for a NaN: no isnan intrinsic here
-            live = sc == sc  # noqa: PLR0124
-            keys.append(f32_key(live.select(sc, fx.Float32(-3.0e38))))
-            sigs.append((sg == sg).select(sg, fx.Float32(0.0)))  # noqa: PLR0124
-        # an entry's id: the lower expert the larger, so it wins a tie
-        ids = [fx.Int32(E - 1) - (lane + 64 * i) for i in range(per)]
-        cand, csig = c["rcand"], c["rsig"]
-        floor = wave_floor(keys, TOPK)
-        n = wave_compact(
+        if const_expr(parts):
+            lgs = [fx.ptr_load(red + (R_LOGIT + lane + 64 * i)) for i in range(per)]
+        else:
+            lgs = [f32_of(got[i][0]) for i in range(per)]
+        me, mw = _route_select(lgs, bias, c["rcand"], c["rsig"], lane, red)
+        if lane < TOPK:
+            c["put"](c["route"], t * 2 * TOPK + lane, me)
+            c["put"](c["route"], t * 2 * TOPK + TOPK + lane, mw)
+    gpu.barrier()
+
+
+@traced
+def _route_select(lgs, bias, cand, csig, lane, red):
+    """One wave: a token's top-16 from its 896 logits (14 a lane, expert lane
+    + 64 i) and the bias; red's R_SIG / R_EXP words are the wave's. -> lane
+    k's (< 16) route words: the rank-k expert and its weight."""
+    per = E // 64
+    keys, sigs = [], []
+    for i in range_constexpr(per):
+        lg = lgs[i]
+        sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+        sc = sg + bias[i]
+        # a NaN logit (a warmup's garbage row) ranks last
+        # x == x is false only for a NaN: no isnan intrinsic here
+        live = sc == sc  # noqa: PLR0124
+        keys.append(f32_key(live.select(sc, fx.Float32(-3.0e38))))
+        sigs.append((sg == sg).select(sg, fx.Float32(0.0)))  # noqa: PLR0124
+    # an entry's id: the lower expert the larger, so it wins a tie
+    ids = [fx.Int32(E - 1) - (lane + 64 * i) for i in range(per)]
+    floor = wave_floor(keys, TOPK)
+    n = wave_compact(
+        cand,
+        ROUTE_CAP,
+        [(keys[i] >= floor, keys[i], ids[i]) for i in range(per)],
+        lane,
+        [(csig, sigs)],
+    )
+    if n <= ROUTE_CAP:
+        _route_rank(cand, csig, n, lane, red)
+    else:
+        sel = wave_kth(keys, TOPK, lane)
+        wave_compact(
             cand,
             ROUTE_CAP,
-            [(keys[i] >= floor, keys[i], ids[i]) for i in range(per)],
+            [(sel[i], keys[i], ids[i]) for i in range(per)],
             lane,
             [(csig, sigs)],
         )
-        if n <= ROUTE_CAP:
-            _route_rank(cand, csig, n, lane, red)
-        else:
-            sel = wave_kth(keys, TOPK, lane)
-            wave_compact(
-                cand,
-                ROUTE_CAP,
-                [(sel[i], keys[i], ids[i]) for i in range(per)],
-                lane,
-                [(csig, sigs)],
-            )
-            _route_rank(cand, csig, fx.Int32(TOPK), lane, red)
-        # the sigmoids in rank order, summed serially (aiter's renorm)
-        total = fx.Float32(0.0)
-        for j in range_constexpr(TOPK):
-            total = total + fx.ptr_load(red + (R_SIG + j))
-        inv = fx.Float32(1.0) / total
-        if lane < TOPK:
-            me = fx.ptr_load(red + (R_EXP + lane)).bitcast(fx.Int32)
-            ms = fx.ptr_load(red + (R_SIG + lane))
-            c["put"](
-                c["route"], t * 2 * TOPK + lane, fx.min(fx.max(me, 0), fx.Int32(E - 1))
-            )
-            c["put"](c["route"], t * 2 * TOPK + TOPK + lane, ms * inv)
+        _route_rank(cand, csig, fx.Int32(TOPK), lane, red)
+    # the sigmoids in rank order, summed serially (aiter's renorm)
+    total = fx.Float32(0.0)
+    for j in range_constexpr(TOPK):
+        total = total + fx.ptr_load(red + (R_SIG + j))
+    inv = fx.Float32(1.0) / total
+    # lanes past TOPK read the wave's other red words: the caller drops them
+    me = fx.ptr_load(red + (R_EXP + lane)).bitcast(fx.Int32)
+    ms = fx.ptr_load(red + (R_SIG + lane))
+    return fx.min(fx.max(me, 0), fx.Int32(E - 1)), ms * inv
+
+
+@traced
+def route_local(c):
+    """``route_local``: every CTA its own route table (``rt["route"]``) from
+    the logits, a token a wave (tokens w, w + WAVES, ..), the same sums and
+    select as ``stage_route``: no ROUTE hand-off between CTAs. A wave's
+    candidates ``c["rloc"]`` (``route_local_lds``), its red words from
+    256 w."""
+    s, lane, wave, rt = c["S"], c["lane"], c["wave"], c["rt"]
+    parts = c.get("route_parts", False)
+    per = E // 64
+    sel = c["rloc"]
+    cand = sel["cand"] + wave * (2 * ROUTE_SLOTS)
+    csig = sel["sig"] + wave * ROUTE_SLOTS
+    red = c["red"] + wave * 256
+    bias = [ld_f32(c["args"]["bias"], lane + 64 * i) for i in range(per)]
+    # the stage before may still read the union's words
     gpu.barrier()
+    for r in range_constexpr(-(-s // WAVES)):
+        t = wave + WAVES * r
+        if t < s:
+            specs = []
+            for i in range_constexpr(per):
+                e = lane + 64 * i
+                src, j = e // (E // TP), e % (E // TP)
+                if const_expr(parts):
+                    for q in range_constexpr(R_PARTS):
+                        at = ((src * R_PARTS + q) * s + t) * (E // TP) + j
+                        specs.append((c["peer"]["rlogp_own"], at, 1))
+                else:
+                    specs.append(
+                        (c["peer"]["rlog_own"], (src * s + t) * (E // TP) + j, 1)
+                    )
+            batch = len(specs) if c.get("batch_polls", False) else POLL_MAX
+            got = c["poll"](specs, batch)
+            lgs = []
+            for i in range_constexpr(per):
+                if const_expr(parts):
+                    # in part order, as ``route_logits`` adds them
+                    v = f32_of(got[i * R_PARTS][0])
+                    for q in range_constexpr(1, R_PARTS):
+                        v = v + f32_of(got[i * R_PARTS + q][0])
+                    lgs.append(v)
+                else:
+                    lgs.append(f32_of(got[i][0]))
+            me, mw = _route_select(lgs, bias, cand, csig, lane, red)
+            if lane < TOPK:
+                fx.ptr_store(me, rt["route"] + (t * 2 * TOPK + lane))
+                fx.ptr_store(
+                    mw.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane)
+                )
+    gpu.barrier()
+
+
+def route_local_lds(s: int, past_ug: bool = False):
+    """``route_local``'s candidates, a wave's ``RouteSelLds`` each: a member
+    of a build's stage union, past the ug member's words when the latent is
+    gathered first (``mask_lds``)."""
+
+    @fx.struct
+    class RouteLocalLds:
+        cand: fx.Array[fx.Int32, WAVES * 2 * ROUTE_SLOTS, 16]
+        sig: fx.Array[fx.Float32, WAVES * ROUTE_SLOTS, 16]
+
+    @fx.struct
+    class RouteLocalPastUgLds:
+        ug: fx.Array[fx.Int32, ug_words(s), 16]
+        cand: fx.Array[fx.Int32, WAVES * 2 * ROUTE_SLOTS, 16]
+        sig: fx.Array[fx.Float32, WAVES * ROUTE_SLOTS, 16]
+
+    return RouteLocalPastUgLds if past_ug else RouteLocalLds
 
 
 # The route's words of ``red`` (one wave's): the picks' sigmoids and experts
@@ -946,7 +1027,9 @@ def load_route(c):
     rt = c["rt"]
     mw = mask_words(s)
     n = s * 2 * TOPK
-    if const_expr(c.get("batch_polls", False) and passes(n) > 1):
+    if const_expr(c.get("route_local", False)):
+        route_local(c)
+    elif const_expr(c.get("batch_polls", False) and passes(n) > 1):
         # every pass's word in one batch (a pass past n polls the last word)
         js = [tid + THREADS * i for i in range(passes(n))]
         got = c["poll"]([(c["route"], fx.min(j, n - 1), 1) for j in js], len(js))

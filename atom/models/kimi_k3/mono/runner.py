@@ -264,6 +264,7 @@ class K3MonoDecodeRunner:
     skip_padding = False
     down_peek = False
     ug_place = False
+    route_local = False
     k1_w_ahead = False
     k1_spread = 0  # ``KdaPreBuild.spread`` of the one-group builds
     k1_tail = MappingProxyType({})  # KdaPreBuild field -> on (``K1_KDA_TAIL_ENVS``)
@@ -279,6 +280,7 @@ class K3MonoDecodeRunner:
         self.skip_padding = _agree_skip_padding(group)
         self.down_peek = _agree_env("ATOM_MONO_K2_DOWN_PEEK", group)
         self.ug_place = _agree_env("ATOM_MONO_K2_UG_PLACE", group)
+        self.route_local = _agree_env("ATOM_MONO_K2_ROUTE_LOCAL", group)
         self.k1_w_ahead = _agree_k1_w_ahead(group)
         self.k1_spread = _agree_k1_spread(group)
         self.k1_w_lines = _agree_env("ATOM_MONO_K1_W_LINES", group)
@@ -581,6 +583,7 @@ class K3MonoDecodeRunner:
                 skip_padding=self.skip_padding,
                 down_peek=self.down_peek,
                 ug_place=self.ug_place,
+                route_local=self.route_local,
                 diag=self.debug,
                 timeline=bool(self.timelines),
                 **k2.handoffs_at(rows, self.handoffs),

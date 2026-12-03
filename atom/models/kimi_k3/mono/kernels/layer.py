@@ -122,6 +122,10 @@ class K2Build:
     # lnorm's sums of squares from the owner beside LATG (LSQ): no hop
     # between a rank's lnorm tasks (``k2b.stage_lnorm_batched``)
     ln_sq: bool = field(default=False, metadata={"sym": "lq"})
+    # every CTA computes the route table itself (``k2b.route_local``), the
+    # same select a wave a token: no ROUTE hop from the route CTAs. Named in
+    # the symbol only when on
+    route_local: bool = field(default=False, metadata={"sym": "rl"})
     # The front switches (``FRONT``), the same sums as well, each named in the
     # symbol only when on. Past one token group, the router's and latent's x
     # staged this many units ahead of their MFMAs (``k2b.early_units``; 0:
@@ -337,7 +341,7 @@ def symbol(key: K2Build) -> str:
     sym = symbol_params(key)
     if key.early_paired:
         del sym["ep"]
-    for name in HANDOFFS + FRONT:
+    for name in HANDOFFS + FRONT + ("route_local",):
         if not getattr(key, name):
             del sym[_SYM[name]]
     return kernel_symbol("k3_mono_k2", **sym)
@@ -385,6 +389,12 @@ def build(key: K2Build):
         down: k2b.down_lds(s)
         rmask: k2b.mask_lds(s, key.latq_first)
         rsel: k2b.RouteSelLds
+        # off: a copy of rsel, the union unchanged
+        rloc: (
+            k2b.route_local_lds(s, key.latq_first)
+            if key.route_local
+            else k2b.RouteSelLds
+        )
 
     @fx.struct
     class Smem:
@@ -438,6 +448,7 @@ def build(key: K2Build):
         st = alloc.allocate(StageLds)
         el, al, ul, dl = st.early.peek(), st.attn.peek(), st.ug.peek(), st.down.peek()
         rsel = st.rsel.peek()
+        rloc = st.rloc.peek()
         # ``layer`` is this launch's slot of the step; the step's first kernel
         # finds every pair zeroed and peer-fenced
         if const_expr(key.diag):
@@ -476,6 +487,8 @@ def build(key: K2Build):
             "batch_polls": key.batch_polls,
             "route_parts": key.route_parts,
             "ln_sq": key.ln_sq,
+            "route_local": key.route_local,
+            "rloc": {"cand": rloc.cand.ptr, "sig": rloc.sig.ptr},
             "early_ahead": key.early_ahead,
             "latq_batch": key.latq_batch,
             "early_yield": key.early_yield,
@@ -586,7 +599,8 @@ def build(key: K2Build):
             stage_oproj(c, o_slot(bid))
             stage_attnres(c, bid, 0, on, tls)
             stamp(on, tls, tid, 13)
-            stage_routes(c, bid)
+            if const_expr(not key.route_local):
+                stage_routes(c, bid)
         if bid >= NA:
             stamp(on, tls, tid, 2)
         # ---- the routed experts

@@ -895,6 +895,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MONO_K2_DOWN_PEEK": lambda: os.getenv("ATOM_MONO_K2_DOWN_PEEK", "0") == "1",
     # Kimi K2: place the ug rounds before the queue's last two (no claim atomic).
     "ATOM_MONO_K2_UG_PLACE": lambda: os.getenv("ATOM_MONO_K2_UG_PLACE", "0") == "1",
+    # Kimi K2: every CTA computes the route table itself (no ROUTE hop).
+    "ATOM_MONO_K2_ROUTE_LOCAL": lambda: os.getenv("ATOM_MONO_K2_ROUTE_LOCAL", "0")
+    == "1",
     # Kimi K2 hand-offs, the same sums, each on by default (0 turns it off):
     # gather the latent before the route (widths up to ``layer.LATQ_FIRST_ROWS``).
     "ATOM_MONO_K2_LATQ_FIRST": lambda: os.getenv("ATOM_MONO_K2_LATQ_FIRST", "1") == "1",
