@@ -41,20 +41,11 @@ _SYNTHETIC_COND_CACHE: dict[tuple[tuple[float, ...], torch.device], torch.Tensor
 # identical on every TP rank: sampled_tokens is broadcast from rank 0 while
 # num_bonus_tokens stays local, so a per-rank torch.rand would desync the two and
 # make the anchor gather read a rejected (-1) column -> the draft model then
-# embeds an invalid id (HSA out-of-bounds). A dedicated device generator re-seeded
-# from the step counter gives that: same Philox stream, so bit-identical uniforms
-# on every rank, and isolated from whatever else consumes the global RNG.
+# embeds an invalid id (HSA out-of-bounds). The kernel draws its uniforms with
+# tl.rand seeded from BASE + a device step counter (`RejectionSampler.
+# synthetic_step`): the same Philox stream on every rank, isolated from the
+# global RNG, and readable from a captured graph (no host seed per step).
 _SYNTHETIC_RNG_BASE_SEED = 0x5EED
-# One generator per device, kept alive so the draw costs a kernel and nothing else.
-_SYNTHETIC_GENERATORS: dict[torch.device, torch.Generator] = {}
-
-
-def _synthetic_generator(device: torch.device) -> torch.Generator:
-    generator = _SYNTHETIC_GENERATORS.get(device)
-    if generator is None:
-        generator = torch.Generator(device=device)
-        _SYNTHETIC_GENERATORS[device] = generator
-    return generator
 
 
 def acceptance_length_to_rates(length: float, n: int) -> list[float]:
@@ -115,14 +106,28 @@ class RejectionSampler(nn.Module):
             if synthetic_acceptance_rates is not None
             else None
         )
-        # Per-step seed for the synthetic RNG, advanced once per forward. Stays in
-        # lockstep across TP ranks (SPMD), so the forced accept/reject pattern is
-        # identical on every rank while still varying step to step.
-        self._synthetic_step = 0
+        # Per-step seed for the synthetic RNG on the device (`synthetic_step`),
+        # advanced once per verify. Stays in lockstep across TP ranks (SPMD), so
+        # the forced accept/reject pattern is identical on every rank while
+        # still varying step to step.
+        self._synthetic_step = None
         # The probability-ratio verify's preallocated scratch and the logits
         # dtype it was compiled for (`arm_ratio`); None while not armed.
         self._ratio_scratch = None
         self._ratio_logits_dtype = None
+
+    def synthetic_step(self, device) -> torch.Tensor:
+        """The synthetic RNG's step counter, [1] int64 on ``device``: a verify
+        reads it, `advance_synthetic` moves it on. A head that verifies inside
+        a decode graph reads this same tensor, so its draw is the eager one."""
+        if self._synthetic_step is None:
+            self._synthetic_step = torch.zeros(1, dtype=torch.int64, device=device)
+        return self._synthetic_step
+
+    def advance_synthetic(self) -> None:
+        """Count one verify (an in-graph head's, which only reads the counter)."""
+        if self._synthetic_step is not None:
+            self._synthetic_step.add_(1)
 
     def arm_ratio(
         self,
@@ -196,11 +201,14 @@ class RejectionSampler(nn.Module):
             bonus_token_ids,
             metadata.bonus_logits_indices,
             synthetic_acceptance_rates=self.synthetic_acceptance_rates,
-            synthetic_step=self._synthetic_step,
+            synthetic_step=(
+                None
+                if self.synthetic_acceptance_rates is None
+                else self.synthetic_step(target_logits.device)
+            ),
             target_token_ids=target_token_ids,
         )
-        if self.synthetic_acceptance_rates is not None:
-            self._synthetic_step += 1
+        self.advance_synthetic()
         return output_token_ids
 
 
@@ -226,8 +234,9 @@ def rejection_sample(
     # Debug override: per-position unconditional acceptance rates, one entry per
     # speculative position (None => normal draft/target path).
     synthetic_acceptance_rates: tuple[float, ...] | None = None,
-    # Per-step seed for the (rank-consistent) synthetic RNG; ignored otherwise.
-    synthetic_step: int = 0,
+    # [1] int64 device step counter seeding the (rank-consistent) synthetic RNG
+    # (`RejectionSampler.synthetic_step`); read, not advanced. Ignored otherwise.
+    synthetic_step: torch.Tensor | None = None,
     target_token_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert input_ids.ndim == 1 and target_logits_indices.ndim == 1
@@ -278,23 +287,14 @@ def rejection_sample(
         cond_rates = _get_synthetic_cond_rates(synthetic_acceptance_rates, device)
         _, target_argmax = topk_select(target_logits, 1, tie="low")
         target_argmax = target_argmax.view(-1)
-        # Rank-consistent uniforms: a dedicated device generator re-seeded from the
-        # step counter draws the same Philox stream on every TP rank / GPU, so the
-        # accept/reject pattern — and hence num_bonus_tokens — matches the
-        # broadcast sampled_tokens. A per-rank unseeded torch.rand would desync
-        # them and make the anchor gather read a -1 column (draft embeds an
-        # invalid id -> crash).
-        #
-        # These stay on the device on purpose. Drawing on the host and copying in
-        # costs a pageable H2D, which PyTorch issues as memcpy + stream sync: the
-        # caller then blocks until the whole target forward has drained, right
-        # between verify and propose, so the draft model's kernels cannot be
-        # dispatched while the target is still running.
-        generator = _synthetic_generator(device)
-        generator.manual_seed(_SYNTHETIC_RNG_BASE_SEED + int(synthetic_step))
-        uniform = torch.rand(
-            num_tokens, dtype=torch.float32, device=device, generator=generator
-        )
+        # Rank-consistent uniforms: the kernel draws them with tl.rand seeded
+        # from the device step counter, the same Philox stream on every TP rank
+        # / GPU, so the accept/reject pattern — and hence num_bonus_tokens —
+        # matches the broadcast sampled_tokens. A per-rank unseeded draw would
+        # desync them and make the anchor gather read a -1 column (draft embeds
+        # an invalid id -> crash). The seed never visits the host, so a decode
+        # graph can record this verify and replay it step after step.
+        assert synthetic_step is not None
         rejection_synthetic_sample_kernel[(batch_size,)](
             output_token_ids,
             verdict,
@@ -304,7 +304,8 @@ def rejection_sample(
             target_argmax,
             bonus_token_ids,
             bonus_logits_indices,
-            uniform,
+            synthetic_step,
+            _SYNTHETIC_RNG_BASE_SEED,
             cond_rates,
             num_spec_steps,
             num_warps=1,
@@ -447,7 +448,7 @@ def rejection_greedy_sample_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["num_spec_steps"])
+@triton.jit(do_not_specialize=["num_spec_steps", "seed_base"])
 def rejection_synthetic_sample_kernel(
     output_token_ids_ptr,  # [batch_size, num_spec_steps + 1]
     verdict_ptr,  # [3, batch_size]: accepted drafts, rejected, anchor row
@@ -457,7 +458,8 @@ def rejection_synthetic_sample_kernel(
     target_argmax_ptr,  # [num_tokens]
     bonus_token_ids_ptr,  # [batch_size]
     bonus_logits_indices_ptr,  # [batch_size]
-    uniform_ptr,  # [num_tokens] — per-position U(0, 1) samples
+    step_ptr,  # [1] int64 — the synthetic RNG's step counter
+    seed_base,  # the seed of step 0 (`_SYNTHETIC_RNG_BASE_SEED`)
     cond_rates_ptr,  # [num_spec_steps] — P(accept pos | accepted through pos-1)
     num_spec_steps,
 ):
@@ -473,11 +475,14 @@ def rejection_synthetic_sample_kernel(
     rejected = False
     num_bonus_token = -1
     INVALID_TOKEN: tl.constexpr = -1
+    seed = seed_base + tl.load(step_ptr)
     for pos in range(num_draft_tokens):
         if rejected:
             output_id = INVALID_TOKEN
         else:
-            u = tl.load(uniform_ptr + start_idx + pos)
+            # Flat draft row = Philox offset: a request's uniforms depend on
+            # its place in the batch, not on how many rows the batch has.
+            u = tl.rand(seed, start_idx + pos)
             acceptance_rate = tl.load(cond_rates_ptr + pos)
             if u < acceptance_rate:
                 # Force-accept: emit the draft's own proposed token.

@@ -1189,6 +1189,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_VERIFY_ONE_BROADCAST": lambda: _flag_env(
         "ATOM_SPEC_VERIFY_ONE_BROADCAST", "1"
     ),
+    # Kimi-K3: verify inside the decode graph (`KimiK3ForCausalLM.compute_head`):
+    # the LM head, the bonus draw and the greedy or forced-acceptance verify are
+    # recorded with each decode request-bucket graph instead of launching
+    # eagerly after it. Read at model-runner init. Off by default.
+    "ATOM_KIMI_VERIFY_IN_GRAPH": lambda: _flag_env("ATOM_KIMI_VERIFY_IN_GRAPH", "0"),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,

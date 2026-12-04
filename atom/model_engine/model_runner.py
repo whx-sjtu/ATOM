@@ -1019,6 +1019,13 @@ class ModelRunner:
         )
         # The installed model's own head output, where it has one: its
         # forward's logits, or a verify's token ids and verdict (`_head_output`).
+        arm_verify_head = getattr(self.model, "arm_verify_head", None)
+        if (
+            envs.ATOM_KIMI_VERIFY_IN_GRAPH
+            and arm_verify_head is not None
+            and getattr(self, "rejection_sampler", None) is not None
+        ):
+            arm_verify_head(self)
         self.compute_head = getattr(self.model, "compute_head", None)
         # A model that can run a whole decode step itself (sampling and
         # verification included); see run_model.
@@ -3405,6 +3412,9 @@ class ModelRunner:
             or get_pcp_world_size() > 1
         ):
             return False
+        head_serves = getattr(self.model, "head_serves", None)
+        if head_serves is not None and not head_serves(batch):
+            return False
         tokens, verdict = head
         bs, steps = batch.total_seqs_num, spec.num_spec_steps
         if (
@@ -3516,6 +3526,8 @@ class ModelRunner:
             # below from the broadcast ids, as on the logits path.
             sampled_tokens, verdict = logits
             sampled_tokens, verdict = sampled_tokens[:bs], verdict[:, :bs]
+            # The head read the forced-acceptance step counter; count its verify.
+            self.rejection_sampler.advance_synthetic()
             num_bonus_tokens, num_reject_tokens, anchors = verdict
             next_token_locs = num_bonus_tokens
             spec_counts = verdict[:2]

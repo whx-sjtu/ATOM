@@ -1339,11 +1339,11 @@ def _verdict_launch(rs, spec, head_ids, sampler, uniform=None, seed=None):
     ml._head_verdict_kernel[(nreq,)](
         out, verdict, cu, spec.input_ids, spec.target_logits_indices, spec.bonus_logits_indices, head_ids,
         uniform if uniform is not None else out, cond,
-        rs._SYNTHETIC_RNG_BASE_SEED + int(sampler._synthetic_step) if seed is None else seed, steps,
+        rs._SYNTHETIC_RNG_BASE_SEED + int(sampler.synthetic_step(dev)) if seed is None and synthetic else (seed or 0), steps,
         SYNTHETIC=synthetic, DRAW=uniform is None, num_warps=1,
     )  # fmt: skip
     if synthetic:
-        sampler._synthetic_step += 1
+        sampler.synthetic_step(dev).add_(1)
     return out, verdict
 
 
@@ -1412,15 +1412,14 @@ def check_verdict_reference():
     frac = [0, 0]
     for d in steps * 4:
         meta, head = scenario(d)
-        u = torch.rand(meta.target_logits_indices.shape[0], dtype=torch.float32, device=dev,
-                       generator=rs._synthetic_generator(dev).manual_seed(rs._SYNTHETIC_RNG_BASE_SEED + fa._synthetic_step))  # fmt: skip
-        f = _verdict_launch(rs, meta, head, fb, u)
-        got["forced, ATOM's uniforms"] &= (
-            same(atom(meta, head, fa), f) and fa._synthetic_step == fb._synthetic_step
-        )
-        fb._synthetic_step -= 1
+        # ATOM's kernel draws tl.rand(BASE + step, row) as the in-graph verdict does
+        f = _verdict_launch(rs, meta, head, fb)
+        got["forced, ATOM's uniforms"] &= same(atom(meta, head, fa), f) and int(
+            fa.synthetic_step(dev)
+        ) == int(fb.synthetic_step(dev))
+        fb.synthetic_step(dev).sub_(1)
         dr = _verdict_launch(rs, meta, head, fb)
-        fb._synthetic_step -= 1
+        fb.synthetic_step(dev).sub_(1)
         got["drawn: re-run equal"] &= same(dr, _verdict_launch(rs, meta, head, fb))
         acc = dr[1][0].cpu()
         for r, n in enumerate(d):

@@ -4360,6 +4360,24 @@ class KimiK3ForCausalLM(nn.Module):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
+    # The verify inside the decode graph (`verify_head.VerifyHead`), None until
+    # `arm_verify_head` (ATOM_KIMI_VERIFY_IN_GRAPH).
+    _verify_head = None
+
+    def arm_verify_head(self, runner) -> None:
+        from atom.models.kimi_k3.verify_head import VerifyHead
+
+        self._verify_head = VerifyHead(self.compute_logits, runner)
+
+    def compute_head(self, hidden_states: torch.Tensor):
+        """The verify's output ids and verdict where the head is armed and the
+        forward is a full-span speculative decode, else None (the logits)."""
+        head = self._verify_head
+        return None if head is None else head(hidden_states)
+
+    def head_serves(self, batch) -> bool:
+        return self._verify_head is not None and self._verify_head.serves(batch)
+
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # The loader matches expert entries as substrings of full checkpoint
         # names, so keep these generic enough to match each layer's
