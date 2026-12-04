@@ -856,13 +856,50 @@ def _route_select(lgs, bias, cand, csig, lane, red):
 
 
 @traced
+def _route_local_tok(c, t, parts, per, bias, cand, csig, red):
+    """``route_local``'s token ``t``: a helper so no branch-local names (the
+    polled mailboxes) leak across the unrolled ``if t < s`` as carried state."""
+    s, lane, rt = c["S"], c["lane"], c["rt"]
+    specs = []
+    for i in range_constexpr(per):
+        e = lane + 64 * i
+        src, j = e // (E // TP), e % (E // TP)
+        if const_expr(parts):
+            for q in range_constexpr(R_PARTS):
+                at = ((src * R_PARTS + q) * s + t) * (E // TP) + j
+                specs.append((c["peer"]["rlogp_own"], at, 1))
+        else:
+            specs.append(
+                (c["peer"]["rlog_own"], (src * s + t) * (E // TP) + j, 1)
+            )
+    batch = len(specs) if c.get("batch_polls", False) else POLL_MAX
+    got = c["poll"](specs, batch)
+    lgs = []
+    for i in range_constexpr(per):
+        if const_expr(parts):
+            # in part order, as ``route_logits`` adds them
+            v = f32_of(got[i * R_PARTS][0])
+            for q in range_constexpr(1, R_PARTS):
+                v = v + f32_of(got[i * R_PARTS + q][0])
+            lgs.append(v)
+        else:
+            lgs.append(f32_of(got[i][0]))
+    me, mw = _route_select(lgs, bias, cand, csig, lane, red)
+    if lane < TOPK:
+        fx.ptr_store(me, rt["route"] + (t * 2 * TOPK + lane))
+        fx.ptr_store(
+            mw.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane)
+        )
+
+
+@traced
 def route_local(c):
     """``route_local``: every CTA its own route table (``rt["route"]``) from
     the logits, a token a wave (tokens w, w + WAVES, ..), the same sums and
     select as ``stage_route``: no ROUTE hand-off between CTAs. A wave's
     candidates ``c["rloc"]`` (``route_local_lds``), its red words from
     256 w."""
-    s, lane, wave, rt = c["S"], c["lane"], c["wave"], c["rt"]
+    s, lane, wave = c["S"], c["lane"], c["wave"]
     parts = c.get("route_parts", False)
     per = E // 64
     sel = c["rloc"]
@@ -875,36 +912,7 @@ def route_local(c):
     for r in range_constexpr(-(-s // WAVES)):
         t = wave + WAVES * r
         if t < s:
-            specs = []
-            for i in range_constexpr(per):
-                e = lane + 64 * i
-                src, j = e // (E // TP), e % (E // TP)
-                if const_expr(parts):
-                    for q in range_constexpr(R_PARTS):
-                        at = ((src * R_PARTS + q) * s + t) * (E // TP) + j
-                        specs.append((c["peer"]["rlogp_own"], at, 1))
-                else:
-                    specs.append(
-                        (c["peer"]["rlog_own"], (src * s + t) * (E // TP) + j, 1)
-                    )
-            batch = len(specs) if c.get("batch_polls", False) else POLL_MAX
-            got = c["poll"](specs, batch)
-            lgs = []
-            for i in range_constexpr(per):
-                if const_expr(parts):
-                    # in part order, as ``route_logits`` adds them
-                    v = f32_of(got[i * R_PARTS][0])
-                    for q in range_constexpr(1, R_PARTS):
-                        v = v + f32_of(got[i * R_PARTS + q][0])
-                    lgs.append(v)
-                else:
-                    lgs.append(f32_of(got[i][0]))
-            me, mw = _route_select(lgs, bias, cand, csig, lane, red)
-            if lane < TOPK:
-                fx.ptr_store(me, rt["route"] + (t * 2 * TOPK + lane))
-                fx.ptr_store(
-                    mw.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane)
-                )
+            _route_local_tok(c, t, parts, per, bias, cand, csig, red)
     gpu.barrier()
 
 
