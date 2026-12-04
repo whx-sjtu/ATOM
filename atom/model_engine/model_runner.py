@@ -3525,7 +3525,11 @@ class ModelRunner:
             # the rejection sampler gives them. The next ids are gathered
             # below from the broadcast ids, as on the logits path.
             sampled_tokens, verdict = logits
-            sampled_tokens, verdict = sampled_tokens[:bs], verdict[:, :bs]
+            # Copied out of the graph pool: the next replay rewrites it while the
+            # side-stream D2H of spec_counts (ordered after forward_done_event
+            # only) may still be pending, so the host would read stale counts.
+            sampled_tokens = sampled_tokens[:bs].clone()
+            verdict = verdict[:, :bs].clone()
             # The head read the forced-acceptance step counter; count its verify.
             self.rejection_sampler.advance_synthetic()
             num_bonus_tokens, num_reject_tokens, anchors = verdict
