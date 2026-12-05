@@ -162,6 +162,10 @@ class LMCacheMPConnector(KVConnectorBase):
         # Same-step saves of the current step, held until their forward is
         # enqueued (`after_forward`) -- and, inline, until it has finished.
         self._after_forward_saves: list[MPReqMeta] = []
+        # OFFLOAD_MP_SAVE_AFTER_ENQUEUE, inline only: earlier-step saves with
+        # the fence recorded before this step's forward, submitted once the
+        # forward is enqueued so their host cost overlaps it.
+        self._enqueued_saves: list[tuple[MPReqMeta, Any]] = []
         self._after_forward_ran = False
         self._late_flush_logged = False
         # Polling transfer thread only. Submissions it has queued, by request:
@@ -407,7 +411,15 @@ class LMCacheMPConnector(KVConnectorBase):
                 event = self._producer_fence()
             if load:
                 self._dispatch(self._submit_load, req, event)
-            if save:
+            if (
+                save
+                and self._transfer is None
+                and envs.OFFLOAD_MP_SAVE_AFTER_ENQUEUE
+                # It would record its own fence at submission: behind the forward.
+                and not _records_its_own_events(self._adapter)
+            ):
+                self._enqueued_saves.append((req, event))
+            elif save:
                 self._dispatch(self._submit_save, req, event)
 
     def after_forward(self) -> None:
@@ -423,6 +435,7 @@ class LMCacheMPConnector(KVConnectorBase):
         inline, `get_finished` submits it after the forward has returned.
         """
         self._after_forward_ran = True
+        self._submit_enqueued_saves()
         transfer = self._transfer
         if transfer is None or not self._after_forward_saves:
             return
@@ -431,8 +444,15 @@ class LMCacheMPConnector(KVConnectorBase):
         for req in saves:
             self._dispatch(self._submit_save, req, event, ready=event.query)
 
+    def _submit_enqueued_saves(self) -> None:
+        # Their fence predates this forward: the blocks they read are final.
+        saves, self._enqueued_saves = self._enqueued_saves, []
+        for req, event in saves:
+            self._dispatch(self._submit_save, req, event)
+
     def _flush_after_forward(self) -> None:
         """Submit held same-step saves; their forward is enqueued or done."""
+        self._submit_enqueued_saves()
         saves, self._after_forward_saves = self._after_forward_saves, []
         if not saves:
             return

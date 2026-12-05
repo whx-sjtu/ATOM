@@ -2188,6 +2188,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # lmcache_mp without the transfer thread: submit an earlier step's save
+    # after this step's forward is enqueued (fenced before it), not before.
+    "OFFLOAD_MP_SAVE_AFTER_ENQUEUE": lambda: _flag_env(
+        "OFFLOAD_MP_SAVE_AFTER_ENQUEUE"
+    ),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.

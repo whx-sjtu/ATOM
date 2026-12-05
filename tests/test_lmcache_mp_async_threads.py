@@ -664,3 +664,27 @@ def test_note_is_ignored_when_same_step_saves_are_off():
     sched.update_state_after_alloc(seq)
     sched.note_scheduled_tokens({seq.id: seq}, [16])
     assert _saves(sched.build_connector_meta()) == []
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_inline_earlier_step_save_goes_out_after_enqueue_with_pre_forward_fence(
+    monkeypatch,
+):
+    monkeypatch.setenv("OFFLOAD_MP_SAVE_AFTER_ENQUEUE", "1")
+    adapter = _RecordingAdapter()
+    worker = _fenced_worker(adapter, threaded=False)
+    worker.start_load_kv(_meta(_save(5, after_forward=False)))
+    assert adapter.saves == []  # not on the pre-forward path
+    worker.after_forward()
+    assert _submitted(adapter) == [("atom-offload-dp0:5", "fence0")]
+    worker.get_finished()
+    assert len(adapter.saves) == 1
+    # a runner that never calls after_forward: get_finished submits it
+    worker.start_load_kv(_meta(_save(6, after_forward=False)))
+    worker.get_finished()
+    assert _submitted(adapter)[1] == ("atom-offload-dp0:6", "fence1")
+    # an adapter that records its own fence keeps the pre-forward submit
+    monkeypatch.setattr(type(adapter), "ACCEPTS_RECORDED_PRODUCER_EVENTS", False)
+    adapter._producer_events = object()
+    worker.start_load_kv(_meta(_save(7, after_forward=False)))
+    assert len(adapter.saves) == 3
