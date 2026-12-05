@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
+from atom.utils import PinnedStage
 from atom.model_ops.indexer.layout import fp4_scale_byte
 from atom.model_ops.sparse_indexer_fp4 import fp4_index_scale_rows
 
@@ -38,6 +39,7 @@ def staging():
         "PRESHUFFLE": "preshuffle",
         "fp4_scale_byte": fp4_scale_byte,
         "fp4_index_scale_rows": fp4_index_scale_rows,
+        "PinnedStage": PinnedStage,
         "upload_numpy": lambda values, device: torch.from_numpy(values.copy()).to(
             device
         ),
@@ -288,3 +290,16 @@ def test_fp4_pool_and_dcp_lut_reject_non64_blocks(layout, block):
         _pool(layout, block)
     with pytest.raises(ValueError, match="64-row blocks"):
         fp4_index_scale_rows(torch.arange(block), block)
+
+
+def test_pinned_stage_reuses_one_block_without_aliasing():
+    stage = PinnedStage()
+    first = stage.upload(np.arange(5, dtype=np.int32).reshape(5), "cpu")
+    block = stage.buf
+    second = stage.upload(np.arange(3, dtype=np.int64)[::-1].copy(), "cpu")
+    assert stage.buf is block  # 24 B fits the 32 B block: no new allocation
+    assert first.tolist() == [0, 1, 2, 3, 4] and second.tolist() == [2, 1, 0]
+    assert second.dtype == torch.int64
+    big = np.arange(300_000, dtype=np.int32)  # past the 512 KiB pageable cliff
+    assert torch.equal(stage.upload(big, "cpu"), torch.from_numpy(big))
+    assert stage.buf.numel() == 1 << 21

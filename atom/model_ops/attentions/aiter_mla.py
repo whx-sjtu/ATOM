@@ -110,7 +110,7 @@ from atom.model_ops.sparse_mla_work_plan import (
     sparse_mtp_templates,
     whole_row_plan_rows_per_cu,
 )
-from atom.utils import CpuGpuBuffer, envs, upload_numpy
+from atom.utils import CpuGpuBuffer, PinnedStage, envs, upload_numpy
 from atom.utils.block_convert import (
     decompose_slots_triton,
     kv_indices_generate_triton,
@@ -2348,7 +2348,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         # Upload both slot lists together; derive the layout-specific metadata
         # once per forward, rather than rebuilding it in every layer.
-        slots = upload_numpy(
+        # Its own pinned block: past the pageable cliff at long contexts, and a
+        # fresh pinned block every prefill fragments the host allocator.
+        if getattr(self, "_fp4_slots_stage", None) is None:
+            self._fp4_slots_stage = PinnedStage()
+        slots = self._fp4_slots_stage.upload(
             np.concatenate([read, stage]).astype(np.int32), self.device
         )
         lut = getattr(self, "_fp4_scale_row_lut", None)

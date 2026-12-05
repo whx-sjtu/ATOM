@@ -30,6 +30,7 @@ def _namespace():
     from atom.model_ops.indexer import fp4_stage
     from atom.model_ops.indexer.layout import fp4_scale_byte
     from atom.model_ops.sparse_indexer_fp4 import fp4_index_scale_rows
+    from atom.utils import PinnedStage
 
     namespace = {
         "torch": torch,
@@ -39,6 +40,7 @@ def _namespace():
         "fp4_scale_byte": fp4_scale_byte,
         "fp4_index_scale_rows": fp4_index_scale_rows,
         "fp4_stage": fp4_stage,
+        "PinnedStage": PinnedStage,
         "upload_numpy": lambda values, device: torch.from_numpy(values.copy()).to(
             device
         ),

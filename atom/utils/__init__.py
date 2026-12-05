@@ -668,6 +668,39 @@ def upload_numpy(arr: np.ndarray, device, *, non_blocking: bool = True) -> torch
     return staged.to(device, non_blocking=non_blocking)
 
 
+class PinnedStage:
+    """One call site's own pinned host block for an `upload_numpy`-style upload
+    made every forward whose size varies (so a `CpuGpuBuffer` cannot be sized
+    up front). Grow-only; before refilling it waits for its own last copy,
+    which was issued a forward earlier, so the wait is normally already over.
+    The device tensor is fresh each call, as with `upload_numpy`."""
+
+    def __init__(self) -> None:
+        self.buf: torch.Tensor | None = None
+        self.done = None  # event after the last copy out of `buf`
+
+    def upload(self, arr: np.ndarray, device) -> torch.Tensor:
+        if self.done is not None:
+            self.done.synchronize()
+        n = arr.nbytes
+        if self.buf is None or self.buf.numel() < n:
+            # Power-of-two growth: a varying size settles on one block.
+            self.buf = torch.empty(
+                1 << max(n - 1, 1).bit_length(),
+                dtype=torch.uint8,
+                pin_memory=torch.cuda.is_available(),
+            )
+        host = self.buf[:n].view(torch.from_numpy(arr[:0]).dtype).view(arr.shape)
+        np.copyto(host.numpy(), arr)
+        out = host.to(device, non_blocking=True)
+        if out.is_cuda:
+            self.done = torch.cuda.Event()
+            self.done.record()
+        elif out.data_ptr() == host.data_ptr():
+            out = out.clone()  # a CPU "upload" must not alias the reused block
+        return out
+
+
 def pack_rows(dst: np.ndarray, rows: Sequence) -> None:
     """Left-align ragged `rows` into a 2-D int32 `dst`, zero-filling the rest.
 
