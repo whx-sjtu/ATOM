@@ -303,3 +303,12 @@ def test_pinned_stage_reuses_one_block_without_aliasing():
     big = np.arange(300_000, dtype=np.int32)  # past the 512 KiB pageable cliff
     assert torch.equal(stage.upload(big, "cpu"), torch.from_numpy(big))
     assert stage.buf.numel() == 1 << 21
+
+
+def test_pinned_stage_block_stays_on_host_under_a_default_device():
+    # The model runner calls torch.set_default_device(cuda); an unplaced
+    # torch.empty(pin_memory=True) then raised "Only dense CPU tensors can be pinned".
+    stage = PinnedStage()
+    with torch.device("meta"):
+        out = stage.upload(np.arange(4, dtype=np.int32), "cpu")
+    assert stage.buf.device.type == "cpu" and out.tolist() == [0, 1, 2, 3]

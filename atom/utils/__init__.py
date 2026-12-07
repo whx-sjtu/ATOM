@@ -685,9 +685,12 @@ class PinnedStage:
         n = arr.nbytes
         if self.buf is None or self.buf.numel() < n:
             # Power-of-two growth: a varying size settles on one block.
+            # device="cpu": the model runner sets a GPU default device, and a
+            # pinned empty() left unplaced lands there and fails to pin.
             self.buf = torch.empty(
                 1 << max(n - 1, 1).bit_length(),
                 dtype=torch.uint8,
+                device="cpu",
                 pin_memory=torch.cuda.is_available(),
             )
         host = self.buf[:n].view(torch.from_numpy(arr[:0]).dtype).view(arr.shape)
