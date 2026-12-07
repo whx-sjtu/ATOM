@@ -1027,7 +1027,8 @@ def test_side_rs_reduces_shared_beside_the_routed_experts(
 ):
     """The shared experts run first and their reduce-scatter is queued on the
     side stream before the routed experts, in place of the NCCL group; the
-    main stream waits for it after the routed scatter. Same sums as the two
+    main stream waits for it after the routed experts and before the routed
+    scatter, so no rank has two collectives in flight. Same sums as the two
     scatters apart on the main stream."""
     forward = _row_layer_forward(monkeypatch, latent, tokens)
     monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1")
@@ -1043,7 +1044,10 @@ def test_side_rs_reduces_shared_beside_the_routed_experts(
         queued = names.index("side_stream")
         assert names.index("shared_experts") < queued < names.index("experts")
         assert log[queued + 1] == ("pynccl_reduce_scatter", rows)
-        assert names.index("routed_expert_up_proj") < names.index("side_wait")
+        wait = names.index("side_wait")
+        assert names.index("experts") < wait
+        assert wait < len(names) - 1 - names[::-1].index("custom_reduce_scatter")
+        assert wait < names.index("routed_expert_up_proj")
         assert "nccl_group_start" not in names
         assert _comm_log(log) == [
             ("pynccl_reduce_scatter", rows),

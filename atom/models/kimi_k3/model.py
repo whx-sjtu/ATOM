@@ -1011,7 +1011,7 @@ class KimiSparseMoeBlock(nn.Module):
         Under `rows.group_rs` the shared experts run before the routed scatter
         so that both scatters can share one NCCL group. Under `rows.side_rs`
         they run before the routed experts, which their side-stream scatter
-        overlaps.
+        overlaps; the routed scatter waits for it.
         `before_gather` runs just before the gather is queued. `resident`
         skips the gather: the sum lands in this rank's rows of a `[T, H]`
         tensor whose other rows are never written (see `holds_rows`).
@@ -1071,9 +1071,13 @@ class KimiSparseMoeBlock(nn.Module):
         else:
             self.experts(routed_input, router_logits, out=routed_output)
         if shared_rows is not None:
+            # Join the side reduce before the routed one: with both in flight
+            # (pynccl on the side stream, AITER's IPC kernel here) ranks could
+            # pair collectives in different orders and hang.
+            shared = shared_rows()
             return (
                 self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-                + shared_rows()
+                + shared
             )
         if rows.group_rs:
             _log_row_tail_group_rs()
