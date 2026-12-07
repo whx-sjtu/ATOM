@@ -1071,9 +1071,9 @@ class KimiSparseMoeBlock(nn.Module):
         else:
             self.experts(routed_input, router_logits, out=routed_output)
         if shared_rows is not None:
-            # Join the side reduce before the routed one: with both in flight
-            # (pynccl on the side stream, AITER's IPC kernel here) ranks could
-            # pair collectives in different orders and hang.
+            # Join the side reduce before the routed one, so a rank has one
+            # collective in flight: above the pynccl cap the routed scatter is
+            # a second op on the side reduce's communicator, from this stream.
             shared = shared_rows()
             return (
                 self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))

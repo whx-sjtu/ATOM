@@ -192,8 +192,8 @@ class SequenceParallel:
         work queued so far. Returns a callable that makes the current stream
         wait for the reduce and returns its rows; it holds the input until
         then, so call it before the input's memory may be reused, and before
-        the current stream queues its next collective (two collectives in
-        flight on one rank can pair across ranks in either order). One side
+        the current stream queues its next collective (a pynccl one would be
+        ordered after it only by RCCL's own cross-stream wait). One side
         reduce at a time: the side stream runs them in issue order. `stream`:
         run on that existing stream instead of the private priority -1 one."""
         x = _pad_rows(x.contiguous(), self.pad)
