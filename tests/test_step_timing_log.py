@@ -77,5 +77,7 @@ def test_summary_post_prefill_excess():
     one, two = s["after_prefill"][1], s["after_prefill"][2]
     assert (one["n"], one["mean_excess_ms"], one["with_save"]) == (1, 85.0, 1)
     assert two["mean_excess_ms"] == 12.0
+    assert (one["save_mean_excess_ms"], two["save_mean_excess_ms"]) == (85.0, 0.0)
+    assert s["far_save"]["n"] == 0
     assert abs(one["total_excess_s"] - 0.085) < 1e-12
     assert "+1" in S.report(s, 32)
