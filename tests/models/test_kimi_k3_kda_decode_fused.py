@@ -346,6 +346,31 @@ def test_max_waves_bounds_the_fused_path(modules, monkeypatch, waves, cus, fused
         torch.testing.assert_close(out, torch.full_like(out, 3))
 
 
+@pytest.mark.parametrize(
+    "switch,cus,lean",
+    [
+        (None, 5, False),  # off by default
+        ("1", 5, True),  # 6 programs > 5 CUs: two programs a CU
+        ("1", 6, False),  # 6 programs fit one round of one a CU
+        ("0", 5, False),
+    ],
+)
+def test_lean_launch_only_past_one_program_a_cu(
+    modules, monkeypatch, switch, cus, lean
+):
+    c = layer_case(modules, monkeypatch, verify=True)
+    monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_DECODE", "1")
+    if switch is None:
+        monkeypatch.delenv("ATOM_KIMI_K3_KDA_FUSED_LEAN", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_KIMI_K3_KDA_FUSED_LEAN", switch)
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
+    c.attn._forward_impl(c.hidden)
+    ((_, kw),) = c.calls.fused
+    assert kw["LEAN"] is lean
+    assert kw.get("waves_per_eu") == (2 if lean else None)
+
+
 def test_multi_wave_fallback_names_its_bound(modules, monkeypatch, caplog):
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.tp_size, c.attn.tp_rank = 2, 0
