@@ -209,8 +209,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
     def _defer_decode_save(self, seq: Any) -> bool:
         """OFFLOAD_MP_DEFER_DECODE_SAVE: a decoding request's save waits for
         the request to finish. The server's copy then runs between requests
-        instead of under the first decode steps; until then the request owns
-        its blocks and checkpoint, as any running request does."""
+        instead of under the first decode steps. Until then the request keeps
+        its blocks but not a pin on its checkpoint, and cannot be preempted."""
         if (
             not envs.OFFLOAD_MP_DEFER_DECODE_SAVE
             or getattr(seq, "status", None) != SequenceStatus.RUNNING
