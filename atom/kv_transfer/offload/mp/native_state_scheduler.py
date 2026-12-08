@@ -21,6 +21,7 @@ from atom.kv_transfer.offload._offload_common import (
     validated_kv_role,
 )
 from atom.kv_transfer.offload.metadata import LoadSpec, NativeStateTransfer
+from atom.kv_transfer.offload.mp import kvcheck
 from atom.kv_transfer.offload.mp.deployment import (
     _validate_mp_config,
     require_native_state_server,
@@ -659,6 +660,7 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         return operation
 
     def build_connector_meta(self):
+        kvcheck.maybe_drop_hbm(self._block_manager)
         metadata = super().build_connector_meta()
         # Every load parked since the last dispatch was sent or dropped just
         # now. A dropped one leaves its request parked with no transfer to

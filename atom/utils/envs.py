@@ -2200,6 +2200,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # Debug only, empty = off: per-rank byte digests of lmcache_mp native-state
+    # saves and restores under this directory (`offload/mp/kvcheck.py`).
+    "ATOM_LMCACHE_KVCHECK_DIR": lambda: os.getenv("ATOM_LMCACHE_KVCHECK_DIR", ""),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.

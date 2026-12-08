@@ -17,7 +17,11 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
 )
 from atom.kv_transfer.offload._offload_common import max_pending_saves
-from atom.kv_transfer.offload.metadata import NativeStateTransfer
+from atom.kv_transfer.offload.metadata import (
+    LMCacheOffloadMetadata,
+    NativeStateTransfer,
+)
+from atom.kv_transfer.offload.mp import kvcheck
 from atom.kv_transfer.offload.mp.deployment import _mp_session_id, transfer_spec
 from atom.kv_transfer.offload.mp.metadata import MPReqMeta
 from atom.kv_transfer.offload.mp.token_shipping import key_tokens
@@ -62,6 +66,8 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
     """Transfer pinned native images; never read a request's active SLOT to save."""
 
     restores_into_slot = True
+    # Set at registration under ATOM_LMCACHE_KVCHECK_DIR (`kvcheck.py`).
+    _kvcheck: kvcheck.KVCheck | None = None
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -100,6 +106,15 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         reserve = getattr(builder, "reserve_checkpoint_descriptors", None)
         if callable(reserve):
             reserve(self._restore_descriptor_slots)
+        if envs.ATOM_LMCACHE_KVCHECK_DIR:
+            from aiter.dist.parallel_state import get_tp_group
+
+            self._kvcheck = kvcheck.KVCheck(
+                self._native_layout,
+                int(get_tp_group().rank_in_group),
+                self.block_size,
+                self.chunk_size,
+            )
 
     def _submit_native(self, req: MPReqMeta, event: Any, *, loading: bool) -> None:
         completion = req.load_operation if loading else req.save_operation
@@ -258,11 +273,26 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
             compute = torch.cuda.current_stream()
             for event in restores:
                 compute.wait_event(event)
+        if self._kvcheck is not None and isinstance(metadata, LMCacheOffloadMetadata):
+            # Before the fence `super()` records: the server writes after this.
+            self._tokens.resolve(metadata)
+            for req in metadata.requests:
+                if req.load_spec is not None and self._do_load:
+                    start = req.load_spec.hbm_cached_tokens
+                    try:
+                        groups = self._native_block_ids(
+                            req, start, len(req.token_ids), loading=True
+                        )
+                    except ValueError:
+                        continue  # `_submit_native` fails this load itself
+                    self._kvcheck.scrub(groups)
         super().start_load_kv(metadata)
 
     def get_finished(self) -> KVConnectorOutput:
         if self._adapter is not None:
             self._finished_housekeeping()
+        if self._kvcheck is not None:
+            self._kvcheck.flush()
         output = KVConnectorOutput()
         with self._lock:
             for operation_id, pending in list(self._native_saves.items()):
@@ -294,6 +324,16 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         save_spec = pending.request.save_spec
         start = 0 if save_spec is None else int(save_spec.skip_leading_tokens)
         end = len(pending.request.token_ids)
+        if self._kvcheck is not None and result is True and pending.future is not None:
+            req = pending.request
+            self._kvcheck.note(
+                "save",
+                operation_id,
+                req,
+                start,
+                end,
+                self._native_block_ids(req, start, end, loading=False),
+            )
         self._emit_page_source_safe(
             output, pending, _chunk_ranges(start, end, self.chunk_size)
         )
@@ -347,6 +387,17 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
                 return False
             if result is not True:
                 return True
+            if self._kvcheck is not None:
+                req = pending.request
+                start, end = int(req.load_spec.hbm_cached_tokens), len(req.token_ids)
+                self._kvcheck.note(
+                    "load",
+                    operation_id,
+                    req,
+                    start,
+                    end,
+                    self._native_block_ids(req, start, end, loading=True),
+                )
             if pending.request.native_state.kv_only:
                 # PAGE alone: nothing to restore; the replay rebuilds the state.
                 pending.restore_succeeded = True
