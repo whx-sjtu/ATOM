@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""K2's front switches (``layer.FRONT``, on by default): the router's and
-latent's x staged further ahead (``early_ahead``), two latent passes a poll
-(``latq_batch``), the shared gate/up's x staged after theirs (``early_yield``).
-Each keeps every sum and its order; only when loads and polls are issued
-changes."""
+"""K2's front switches (``layer.FRONT``, on by default but ``group0_first``):
+the router's and latent's x staged further ahead (``early_ahead``), two latent
+passes a poll (``latq_batch``), the shared gate/up's x staged after theirs
+(``early_yield``), the router's and latent's group 0 sent before the other
+groups' x is waited for (``group0_first``). Each keeps every sum and its
+order; only when loads and polls are issued changes."""
 
 from dataclasses import fields, replace
 from types import SimpleNamespace
@@ -27,15 +28,22 @@ from atom.mono.runtime.compile import _code_object, kernel_resources, trace
 from atom.utils import envs
 
 SWITCHES = dict(runner.K2_FRONT_ENVS)
-SYMS = {"early_ahead": "ea", "latq_batch": "lb", "early_yield": "ey"}
+SYMS = {
+    "early_ahead": "ea",
+    "latq_batch": "lb",
+    "early_yield": "ey",
+    "group0_first": "gf",
+}
+OFF_BY_DEFAULT = {"ATOM_MONO_K2_GROUP0_FIRST"}
 
 
 @pytest.mark.parametrize("name", sorted(SWITCHES))
-def test_default_is_on(monkeypatch, name):
+def test_default(monkeypatch, name):
+    on = name not in OFF_BY_DEFAULT
     monkeypatch.delenv(name, raising=False)
-    assert getattr(envs, name)
-    monkeypatch.setenv(name, "0")
-    assert not getattr(envs, name)
+    assert getattr(envs, name) == on
+    monkeypatch.setenv(name, "0" if on else "1")
+    assert getattr(envs, name) != on
 
 
 def test_the_switches_are_build_fields():
@@ -64,6 +72,7 @@ def test_keys_take_a_switch_where_it_changes_the_code(rows):
     assert key.early_ahead == (k2.EARLY_AHEAD if groups(rows) > 1 else 0)
     assert key.latq_batch == (moe.latq_passes(rows) > 1)
     assert key.early_yield == (10 <= rows <= 16)
+    assert key.group0_first == (17 <= rows <= 48)
     assert k2.yield_pays(rows) == (
         groups(rows) == 1 and len(gemv.slabs(moe.HIDDEN, rows)) > 1
     )
@@ -122,7 +131,7 @@ def _resources(launcher):
 
 @pytest.mark.parametrize("rows", [5, 10, 20, 60])
 def test_compile_keeps_the_front_and_resources(rows, tmp_path, monkeypatch):
-    """Each switch alone and all three, also where the runner leaves
+    """Each switch alone and all of them, also where the runner leaves
     ``early_yield`` off (``layer.yield_pays``)."""
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
@@ -146,7 +155,7 @@ def test_compile_keeps_the_front_and_resources(rows, tmp_path, monkeypatch):
         assert r["lds"] <= 163840, (arm, r)
         seen[arm] = (access, r)
     off, r_off = seen["off"]
-    for arm in ("early_ahead", "latq_batch"):
+    for arm in ("early_ahead", "latq_batch", "group0_first"):
         assert seen[arm][0] == off
     ey, _ = seen["early_yield"]
     assert ey - off == {

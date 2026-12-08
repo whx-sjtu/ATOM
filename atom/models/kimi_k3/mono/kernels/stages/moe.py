@@ -626,8 +626,9 @@ def early_compute(c, kind, i, q, ops):
     klen, _ = early_shape(kind)
     plan = gemv.slabs(klen, sg)
     xrow = gemv.slab_width(klen, sg) + gemv.LDS_PAD
+    nx = first_xflags(c, kind)
     if const_expr(c.get("xflags") is not None):
-        if tid < c["xflags"]:
+        if tid < nx:
             c["poll"]([(c["xrdy"], tid, 1)])
         if const_expr(kind == 2 and c.get("early_yield", False)):  # noqa: SIM102
             if tid < R_TASKS + L_TASKS:
@@ -637,13 +638,20 @@ def early_compute(c, kind, i, q, ops):
         # ``early_ahead``: the router's and latent's (their weights 28 VGPRs;
         # the sgu's 112 leave no room for more rows: it spilled)
         ahead = 1 if kind == 2 else max(1, c.get("early_ahead", 0))
-        acc = early_units(c, q, klen, [op for sl_ops in ops for op in sl_ops], ahead)
-        for g in range_constexpr(groups(s)):
-            fx.ptr_store(acc[g], red + (wave * 64 + lane) * 4)
+        flat = [op for sl_ops in ops for op in sl_ops]
+        if const_expr(nx != c.get("xflags")):
+            # ``group0_first``: group 0 sent, then the other groups' x waited
+            # for, each group sent once its last unit is multiplied
+            out = lambda g, a: early_group_out(c, kind, i, q, g, a, g == groups(s) - 1)
+            early_units(c, q, klen, flat, ahead, (0,), out)
+            if (tid >= nx) & (tid < c["xflags"]):
+                c["poll"]([(c["xrdy"], tid, 1)])
             gpu.barrier()
-            if const_expr(g == 0):
-                early_staged(c, kind, i, q)
-            early_out(c, kind, i, q, red, TG * g)
+            early_units(c, q, klen, flat, ahead, tuple(range(1, groups(s))), out)
+            return
+        acc = early_units(c, q, klen, flat, ahead)
+        for g in range_constexpr(groups(s)):
+            early_group_out(c, kind, i, q, g, acc[g], g == 0)
         return
     # one token group: its rows staged a slab at a time against the slab's
     # weights. ``range_constexpr`` + indexing, not ``enumerate``: this body is
@@ -668,6 +676,26 @@ def early_compute(c, kind, i, q, ops):
     early_out(c, kind, i, q, red, 0)
 
 
+def first_xflags(c, kind):
+    """The XRDY flags ``early_compute`` polls before its first unit: every
+    group's, or ``group0_first`` the router's and latent's group 0's."""
+    xflags, G = c.get("xflags"), groups(c["S"])
+    if xflags is not None and G > 1 and kind != 2 and c.get("group0_first", False):
+        return xflags // G
+    return xflags
+
+
+@traced
+def early_group_out(c, kind, i, q, g, acc, staged):
+    """Token group g's accumulator ``acc`` -> ``early_out``; ``staged``: this
+    task's x all multiplied (``early_staged``)."""
+    fx.ptr_store(acc, c["red"] + (c["wave"] * 64 + c["lane"]) * 4)
+    gpu.barrier()
+    if const_expr(staged):
+        early_staged(c, kind, i, q)
+    early_out(c, kind, i, q, c["red"], TG * g)
+
+
 @traced
 def early_staged(c, kind, i, q):
     """``early_yield``: router / latent task (i, q) is past its MFMAs (every
@@ -679,12 +707,14 @@ def early_staged(c, kind, i, q):
             c["put"](c["estg"], first + i * parts + q, 1)
 
 
-def early_units(c, q, klen, ops, ahead=1):
+def early_units(c, q, klen, ops, ahead=1, groups_of=None, after=None):
     """``early_compute`` past one token group: ``gemv.staged_units`` over the
     units -- a column group (``gemv.KGROUP``) of a token group -- with x
     ``ahead`` units ahead (``ops``: ``gemv.loads``' entries, one a column group, all in
     flight already). Column groups in order per token group: ``gemv.mfmas``'
-    accumulation order. -> an accumulator a group."""
+    accumulation order. -> an accumulator a group. ``groups_of``: only those
+    token groups, one after another, ``after(g, acc)`` once group g's last
+    unit is multiplied (before the next unit's x is stored)."""
     tid, lane, wave, G = c["tid"], c["lane"], c["wave"], groups(c["S"])
     xrow = gemv.KGROUP + gemv.LDS_PAD
     bufs = [c["xl"], c["xl"] + TG * xrow // 2]
@@ -708,7 +738,11 @@ def early_units(c, q, klen, ops, ahead=1):
             cm=cm,
         )
 
-    units = [(i, g) for i in range(len(ops)) for g in range(G)]
+    n = len(ops)
+    if groups_of is None:
+        units = [(i, g) for i in range(n) for g in range(G)]
+    else:
+        units = [(i, g) for g in groups_of for i in range(n)]
     acc = [fx.Vector.filled(4, 0.0, fx.Float32)] * G
 
     def store(u, xs, buf):
@@ -720,6 +754,8 @@ def early_units(c, q, klen, ops, ahead=1):
         acc[g] = gemv.mfmas_unit(
             lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g]
         )
+        if after is not None and i == n - 1:
+            after(g, acc[g])
 
     gemv.staged_units(
         len(units), ahead, bufs, lambda u: unit_loads(*units[u]), store, multiply

@@ -916,6 +916,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (widths ``layer.yield_pays`` gives).
     "ATOM_MONO_K2_EARLY_YIELD": lambda: os.getenv("ATOM_MONO_K2_EARLY_YIELD", "1")
     == "1",
+    # Kimi K2 front, the same sums, off until its A/B: past one token group (two
+    # or three) the router's and latent's group 0 sent before the other groups'
+    # x is waited for.
+    "ATOM_MONO_K2_GROUP0_FIRST": lambda: os.getenv("ATOM_MONO_K2_GROUP0_FIRST", "0")
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

@@ -22,6 +22,8 @@ shared gate/up GEMVs issue their weights before they first wait.
                      their o_proj
     CTAs 56 .. 151   the shared gate/up (96 tasks, weights right after o_proj)
     CTAs 160 .. 243  router parts (28) and latent parts (56): weights first
+                     (``group0_first`` at three groups: 168 .. 251, past
+                     the AttnRes CTAs)
     every CTA        ug (the first round placed, the rest from a queue); then
                      down (0 .. 223), or the shared SiTU and down (224 .. 255);
                      lnorm (56 .. 83), up (0 .. 55), reduce (200 .. 255)
@@ -73,6 +75,9 @@ def o_slot(bid):
 
 
 E0 = 160  # router / latent CTAs (their weights in flight under their o_proj)
+# ``group0_first`` at three groups: past the AttnRes CTAs (56 g ..), so no
+# router task waits behind group 2's AttnRes
+E0_PAST = 3 * NA
 # timeline points: 0 start, 1 o_proj done / AR reduced, 2 early done / slice,
 # 3 ug, 4 down/sdown, 5 lnorm, 6 up, 7 reduce, 8 gate, 9 mix (x published),
 # 10 route, 11 route table, 12 latent quant, 13 route starts
@@ -80,6 +85,7 @@ TL_POINTS = 18  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down
 # 17 the latent's first block polled
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
+assert E0_PAST + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0_PAST - O0
 
 REGIONS = ("part", "wgt", "msq", "xrdy", "ar", "dg") + k2b.REGIONS
 
@@ -132,6 +138,10 @@ class K2Build:
     # the shared gate/up stages x once this rank's router and latent tasks
     # multiplied theirs (ESTG, ``k2b.early_compute``): x's bandwidth to them
     early_yield: bool = field(default=False, metadata={"sym": "ey"})
+    # past one token group, the router's and latent's group 0 multiplied and
+    # sent once group 0's x is out, the other groups' after theirs
+    # (``k2b.early_compute``); at three groups their CTAs from ``E0_PAST``
+    group0_first: bool = field(default=False, metadata={"sym": "gf"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
 
@@ -188,7 +198,7 @@ def handoffs_at(rows: int, on) -> dict:
     return {**on, "latq_first": bool(on.get("latq_first")) and rows <= LATQ_FIRST_ROWS}
 
 
-FRONT = ("early_ahead", "latq_batch", "early_yield")
+FRONT = ("early_ahead", "latq_batch", "early_yield", "group0_first")
 # ``early_ahead``'s depth when its switch is on (``front_at``)
 EARLY_AHEAD = 3
 
@@ -204,12 +214,20 @@ def yield_pays(rows: int) -> bool:
 def front_at(rows: int, on) -> dict:
     """The front switches ``on`` (field -> on) a ``rows``-row build takes, each
     only where it changes the code (staging past one token group, two latent
-    passes or more) or, ``early_yield``, where it pays (``yield_pays``)."""
+    passes or more) or, ``early_yield``, where it pays (``yield_pays``);
+    ``group0_first`` at two or three groups (at four the AttnRes CTAs reach
+    the router's and latent's)."""
     return {
         "early_ahead": EARLY_AHEAD if on.get("early_ahead") and groups(rows) > 1 else 0,
         "latq_batch": bool(on.get("latq_batch")) and k2b.latq_passes(rows) > 1,
         "early_yield": bool(on.get("early_yield")) and yield_pays(rows),
+        "group0_first": bool(on.get("group0_first")) and 2 <= groups(rows) <= 3,
     }
+
+
+def early_cta0(key: K2Build) -> int:
+    """The router's first CTA, the latent's ``R_TASKS`` past it."""
+    return E0_PAST if key.group0_first and groups(key.tokens) == 3 else E0
 
 
 def peer_extra(key: K2Build) -> tuple:
@@ -366,6 +384,7 @@ def build(key: K2Build):
     play = peer_layout(s, extra)
     RouteLds = k2b.route_lds(s)
     batched_ln = key.batch_polls or key.ln_sq
+    e0 = early_cta0(key)
     stage_lnorm = k2b.stage_lnorm_batched if batched_ln else k2b.stage_lnorm
 
     @fx.struct
@@ -479,6 +498,7 @@ def build(key: K2Build):
             "early_ahead": key.early_ahead,
             "latq_batch": key.latq_batch,
             "early_yield": key.early_yield,
+            "group0_first": key.group0_first,
             "put": mb.put,
             "put_bf": mb.put_bf,
             "put_words": mb.put_words,
@@ -559,10 +579,10 @@ def build(key: K2Build):
         on, tls = key.timeline, lds.tls.ptr
         stamp_begin(on, tls, tid, TL_POINTS)
         # ---- o_proj on every CTA (``o_slot``)
-        eb = bid - E0
+        eb = bid - e0
         lb = eb - k2b.R_TASKS
-        is_r = (bid >= E0) & (eb < k2b.R_TASKS)
-        is_l = (bid >= E0 + k2b.R_TASKS) & (lb < k2b.L_TASKS)
+        is_r = (bid >= e0) & (eb < k2b.R_TASKS)
+        is_l = (bid >= e0 + k2b.R_TASKS) & (lb < k2b.L_TASKS)
         # o_proj first (every AttnRes CTA waits on the slowest partial; loads
         # retire in order), the early weights after: they land before x does
         if bid >= O0:

@@ -140,6 +140,7 @@ K2_FRONT_ENVS = {
     "ATOM_MONO_K2_EARLY_AHEAD": "early_ahead",
     "ATOM_MONO_K2_LATQ_BATCH": "latq_batch",
     "ATOM_MONO_K2_EARLY_YIELD": "early_yield",
+    "ATOM_MONO_K2_GROUP0_FIRST": "group0_first",
 }
 
 # K1's KDA tail switches (``k1.KDA_TAIL``): env -> KdaPreBuild field
