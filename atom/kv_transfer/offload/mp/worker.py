@@ -1044,10 +1044,7 @@ class LMCacheMPConnector(KVConnectorBase):
                 output,
             )
             self._settle_terminal_locked(
-                terminal_saves,
-                terminal_loads,
-                output,
-                None if self._held is None else self._held.append,
+                terminal_saves, terminal_loads, output, self._hold
             )
             self._take_immediate_locked(output)
         return output

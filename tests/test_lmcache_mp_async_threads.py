@@ -641,8 +641,12 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     worker._pending_saves["save:1"] = mp_worker._PendingSave(
         completion="1", future=future, start=0, end=8
     )
+    # A pre-submit drop (no future) settles too, and is not held.
+    worker._pending_saves["save:2"] = mp_worker._PendingSave(
+        completion="2", future=None, start=0, end=8
+    )
     future.ready = True
-    assert worker.get_finished().finished_saving == {"1"}
+    assert worker.get_finished().finished_saving == {"1", "2"}
     assert list(worker._held) == [replaced[0], future]
     lmcache = [future]  # LMCache still holds it until its next submission
     gone = [weakref.ref(future), weakref.ref(replaced[0])]
