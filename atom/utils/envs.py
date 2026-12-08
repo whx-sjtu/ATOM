@@ -745,6 +745,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU": lambda: int(
         os.getenv("ATOM_DCP_DECODE_TEMPLATE_ROWS_PER_CU", "1")
     ),
+    # Widest DCP decode merge (tokens) the mailbox backend takes; wider ones
+    # take pack -> all-to-all -> combine, as merges past its element cap do.
+    # On Kimi-K3 DCP8 (INT12 C48 census, n035) the mailbox combine costs 68 us
+    # after the last rank arrives at 144 tokens, the all-to-all path 48 us in
+    # all at 240. Same BF16 merge, gate rounding within one ulp. 0 (default)
+    # keeps the element cap alone (170 tokens on Kimi-K3).
+    "ATOM_DCP_MAILBOX_MAX_TOKENS": lambda: int(
+        os.getenv("ATOM_DCP_MAILBOX_MAX_TOKENS", "0")
+    ),
     # BF16 V up-projection (W_V absorb bmm) over at most 128 rows: a 32x64x128
     # tile instead of aiter's 128x128x32 fallback. K stays one slice walked in
     # order; outputs measured bit-identical. On by default; 0 keeps aiter's.

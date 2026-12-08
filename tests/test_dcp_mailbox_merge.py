@@ -312,6 +312,16 @@ def test_max_tokens_is_the_widest_decode_step():
 
 
 @needs_dcp_ops
+@pytest.mark.parametrize("cap,expected", [("0", 252), ("64", 64), ("400", 252)])
+def test_atom_dcp_mailbox_max_tokens_caps_the_widest_step(monkeypatch, cap, expected):
+    """Kimi-K3 C48: 42 seqs x (1 + 5 drafts); a cap sends wider merges to a2a."""
+    monkeypatch.setenv("ATOM_DCP_MAILBOX_MAX_TOKENS", cap)
+    spec = SimpleNamespace(num_speculative_tokens=5)
+    cfg = SimpleNamespace(max_num_seqs=42, speculative_config=spec)
+    assert dcp_ops.dcp_mailbox_max_tokens(cfg) == expected
+
+
+@needs_dcp_ops
 @pytest.mark.parametrize("decode,expected", [(True, "mailbox"), (False, "a2a")])
 def test_only_decode_takes_the_mailbox(monkeypatch, decode, expected):
     from atom.model_ops.attention_mla import MLAAttention

@@ -1207,10 +1207,13 @@ def _mailbox_key(cp_group, heads, dim):
 
 
 def dcp_mailbox_max_tokens(atom_config) -> int:
-    """The widest decode step: every sequence verifying all its draft tokens."""
+    """The widest decode step: every sequence verifying all its draft tokens,
+    capped by ATOM_DCP_MAILBOX_MAX_TOKENS when that is set."""
     spec = atom_config.speculative_config
     drafts = (spec.num_speculative_tokens or 0) if spec is not None else 0
-    return atom_config.max_num_seqs * (1 + drafts)
+    widest = atom_config.max_num_seqs * (1 + drafts)
+    cap = envs.ATOM_DCP_MAILBOX_MAX_TOKENS
+    return min(widest, cap) if cap > 0 else widest
 
 
 def prepare_dcp_mailbox(cp_group, heads, dim, max_tokens) -> bool:
