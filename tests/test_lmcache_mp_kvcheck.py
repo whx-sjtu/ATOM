@@ -44,8 +44,8 @@ def test_digest_rows_sees_every_byte_and_pads():
         y = x.clone()
         y[row, col] ^= 0x01
         d = kvcheck.digest_rows(y, weights)
-        changed = (d != base).any(dim=1).tolist()
-        assert changed == [r == row for r in range(3)]
+        # Both 64-bit halves move, and only in the changed row.
+        assert (d != base).tolist() == [[r == row] * 2 for r in range(3)]
 
 
 def test_drop_hbm_trigger_fires_once(tmp_path, monkeypatch):
@@ -139,3 +139,5 @@ def test_a_restore_pairs_with_its_save_and_sees_unwritten_and_poisoned_blocks(
         ("0", 1)
     ]
     assert _records(tmp_path, "load")[-1]["poisoned"] == [0, 1]
+    # The inversion lives in the record only: the served KV is restored.
+    assert torch.equal(page[24], page[3])  # chunk 1 starts at block 24 (from 3)

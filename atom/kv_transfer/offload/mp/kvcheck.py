@@ -17,7 +17,8 @@ Load destinations are filled with ``SCRUB`` before the load's fence, so a byte
 the server did not write cannot pass as restored. A chunk is named by a hash
 of the token prefix it ends (`chunk_keys`), so a checker pairs a restore with
 the saves of the same prompt. While ``<dir>/poison`` exists, rank 0 inverts
-one restored PAGE block before its digest (the red control). The scheduler
+one restored PAGE block before its digest and back after (the red control,
+in the record only). The scheduler
 drops the HBM prefix index once when ``<dir>/drop_hbm`` appears
 (`maybe_drop_hbm`).
 """
@@ -154,6 +155,10 @@ class KVCheck:
                 x = torch.cat([t[s:e] for s, e in block_runs(ids)]).reshape(rows, -1)
                 parts.append(digest_rows(x, self.weights))
                 layout.append([i, rows])
+            if poisoned is not None:
+                # Undone once copied into the digest: inverted FP8 KV is NaN, and
+                # the request decodes on it next (a NaN MoE route can fault).
+                self.tensors[self.page[0]][block].bitwise_not_()
             event = torch.cuda.Event()
             event.record()
             meta = {
