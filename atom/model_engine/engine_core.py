@@ -35,6 +35,7 @@ from atom.model_engine.sequence import (
     new_block_table,
 )
 from atom.model_engine.state_runtime import StateRuntime
+from atom.model_engine.step_timing_log import StepTimingLog
 from atom.observability import tracing
 from atom.structured_output import is_structured
 from atom.utils import (
@@ -94,6 +95,8 @@ class EngineCore:
     # Whether the engine reports its prefill backlog to the CoreManager
     # (`share_cache` routing); the data-parallel engine turns it on.
     _report_backlog = False
+    # ATOM_STEP_TIMING_LOG's writer (`step_timing_log.py`); None when off.
+    _step_log: StepTimingLog | None = None
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -261,6 +264,9 @@ class EngineCore:
             ):
                 self._init_prefill_delayer(config)
 
+        self._step_log = StepTimingLog.from_env(
+            config.parallel_config.data_parallel_rank
+        )
         self._dynamic_chunking_enabled = config.enable_dynamic_chunking
         self._dynamic_chunking_poll_countdown = DYNAMIC_CHUNKING_POLL_STEPS
 
@@ -310,6 +316,11 @@ class EngineCore:
                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
                 prefill_decode_interval_partial=envs.ATOM_PREFILL_DECODE_INTERVAL_PARTIAL,
+                partial_continue=(
+                    envs.ATOM_PREFILL_PARTIAL_INTERVAL
+                    if envs.ATOM_PREFILL_PARTIAL_CONTINUE
+                    else None
+                ),
                 prefill_decode_interval_busy=envs.ATOM_PREFILL_DECODE_INTERVAL_BUSY,
                 busy_queue=envs.ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE,
                 exchange_prefill_costs=self.scheduler.cost_balance,
@@ -618,6 +629,9 @@ class EngineCore:
             self.runner_mgr.call_func("release_multimodal_requests", request_ids)
 
     def _process_engine_step_inner(self):
+        step_log = self._step_log
+        if step_log is not None:
+            t_step = time.monotonic()
         # Clear before scheduling/polling, never between checking progress and
         # waiting. Arrivals during this step remain latched until the next step.
         if self.kv_transfer_enabled:
@@ -657,9 +671,13 @@ class EngineCore:
             self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            if step_log is not None:
+                t_fwd = time.monotonic()
             fwd_out = self.runner_mgr.call_func(
                 "forward", scheduled_batch, wait_out=True
             )
+            if step_log is not None:
+                t_fwd_end = time.monotonic()
             if (
                 self.scheduler.prefill_delayer is not None
                 and scheduled_batch.total_seqs_num_prefill > 0
@@ -681,6 +699,8 @@ class EngineCore:
             return False
 
         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
+        if step_log is not None:
+            step_log.record(t_step, t_fwd, t_fwd_end, scheduled_batch)
         return True
 
     def _wait_for_kv_progress(self) -> None:

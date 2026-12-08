@@ -8,6 +8,10 @@ head of `waiting` would compute, capped; 0 (default) changes nothing.
 ATOM_PREFILL_DECODE_INTERVAL_PARTIAL: after a prefill that leaves a chunked
 prefill in progress, the delayer arms this (shorter) decode interval instead of
 ATOM_PREFILL_DECODE_INTERVAL; unset (default) keeps one interval.
+
+ATOM_PREFILL_PARTIAL_CONTINUE / _INTERVAL N: after such a prefill the delayer
+arms N decode passes and then fires the next chunk without coalescing; every
+other row of the decision table is unchanged.
 """
 
 from unittest import mock
@@ -163,3 +167,107 @@ class TestPartialInterval:
         assert _delayer(8, 20).prefill_decode_interval_partial == 8
         # Without an interval there is nothing to shorten.
         assert _delayer(0, 4).prefill_decode_interval_partial is None
+
+
+INTERVAL = 24
+TAIL = 7232  # a 40k prompt's last chunk: fill 0.44, below the 0.9 target
+
+
+def _continue_delayer(partial_continue=2, busy=None, partial=None, interval=INTERVAL):
+    # Production coalescer defaults (target fill 0.9, partial bound 100): only
+    # the decode interval and the new row can release the tail chunk early.
+    return PrefillDelayer(
+        dp_size=1,
+        cpu_group=None,
+        max_num_batched_tokens=16384,
+        stall_ticks=1000,
+        prefill_decode_interval=interval,
+        prefill_decode_interval_partial=partial,
+        partial_continue=partial_continue,
+        prefill_decode_interval_busy=busy,
+    )
+
+
+def _tick(d, has_partial, queued=0):
+    return d.should_allow_prefill(
+        prefillable=True,
+        pending_tokens=TAIL,
+        running_decode_batch=30,
+        kv_usage=0.5,
+        has_partial=has_partial,
+        queued_requests=queued,
+    ).allow
+
+
+def _held_after_prefill(d, has_partial, queued=0, limit=200):
+    """Decisions held after a prefill forward until the next FIRE (None if
+    none within `limit`)."""
+    d.notify_prefill_executed()
+    for n in range(limit):
+        if _tick(d, has_partial, queued):
+            return n
+    return None
+
+
+class TestPartialContinue:
+    def test_off_partial_waits_interval_then_coalescer(self):
+        d = _continue_delayer(partial_continue=None)
+        assert d.partial_continue is False
+        assert _tick(d, False) is True  # first call seeds
+        # 24 protected passes, then the partial bound (100 coalescer ticks)
+        assert _held_after_prefill(d, True) == INTERVAL + 100
+        assert d._stat_hold_decode_interval == INTERVAL
+
+    def test_partial_fires_after_n_decode_passes(self):
+        d = _continue_delayer()
+        assert d.partial_continue is True
+        assert _tick(d, False) is True
+        assert _held_after_prefill(d, True) == 2
+        assert d._stat_hold_decode_interval == 2
+        assert d._stat_fire_partial == 1
+        # and again for the chunk after it
+        assert _held_after_prefill(d, True) == 2
+
+    def test_whole_prefill_keeps_interval_and_coalescer(self):
+        d = _continue_delayer()
+        assert _tick(d, False) is True
+        # No partial left: the full interval, then the fill target holds the
+        # (non-partial) waiting work as before.
+        assert _held_after_prefill(d, False, limit=INTERVAL + 5) is None
+        assert d._stat_hold_decode_interval == INTERVAL
+        assert d._stat_fire_partial == 0
+
+    def test_shorter_busy_interval_still_wins(self):
+        d = _continue_delayer(busy=1)
+        assert _tick(d, False) is True
+        assert _held_after_prefill(d, True, queued=2) == 1
+
+    def test_replaces_the_partial_interval(self):
+        assert _continue_delayer(partial=8).prefill_decode_interval_partial == 2
+        assert (
+            _continue_delayer(partial=8, partial_continue=None).partial_continue
+            is False
+        )
+
+    def test_clamped_and_needs_an_interval(self):
+        assert (
+            _continue_delayer(partial_continue=0).prefill_decode_interval_partial == 1
+        )
+        assert (
+            _continue_delayer(partial_continue=50).prefill_decode_interval_partial == 24
+        )
+        d = _continue_delayer(interval=0)
+        assert d.partial_continue is False
+        assert d.prefill_decode_interval_partial is None
+
+    def test_env_defaults(self, monkeypatch):
+        from atom.utils import envs
+
+        monkeypatch.delenv("ATOM_PREFILL_PARTIAL_CONTINUE", raising=False)
+        monkeypatch.delenv("ATOM_PREFILL_PARTIAL_INTERVAL", raising=False)
+        assert envs.ATOM_PREFILL_PARTIAL_CONTINUE is False
+        assert envs.ATOM_PREFILL_PARTIAL_INTERVAL == 2
+        monkeypatch.setenv("ATOM_PREFILL_PARTIAL_CONTINUE", "1")
+        monkeypatch.setenv("ATOM_PREFILL_PARTIAL_INTERVAL", "3")
+        assert envs.ATOM_PREFILL_PARTIAL_CONTINUE is True
+        assert envs.ATOM_PREFILL_PARTIAL_INTERVAL == 3

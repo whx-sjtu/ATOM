@@ -2006,6 +2006,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if os.getenv("ATOM_PREFILL_DECODE_INTERVAL_PARTIAL", "").strip() == ""
         else int(os.getenv("ATOM_PREFILL_DECODE_INTERVAL_PARTIAL"))
     ),
+    # A prefill that leaves a chunked prefill in progress arms
+    # ATOM_PREFILL_PARTIAL_INTERVAL decode passes (clamped to 1..interval, in
+    # place of ATOM_PREFILL_DECODE_INTERVAL_PARTIAL), after which the next
+    # chunk fires without coalescing. Needs an interval. Off by default.
+    "ATOM_PREFILL_PARTIAL_CONTINUE": lambda: (
+        os.getenv("ATOM_PREFILL_PARTIAL_CONTINUE", "0").lower() in ("1", "true")
+    ),
+    "ATOM_PREFILL_PARTIAL_INTERVAL": lambda: int(
+        os.getenv("ATOM_PREFILL_PARTIAL_INTERVAL", "2") or "2"
+    ),
+    # One line per engine step with a forward (DP rank 0) to
+    # ATOM_STEP_TIMING_PATH (unset: atom_step_timing-<pid>.log beside the file
+    # stdout goes to, else in the temp dir); see atom/model_engine/step_timing_log.py.
+    "ATOM_STEP_TIMING_LOG": lambda: (
+        os.getenv("ATOM_STEP_TIMING_LOG", "0").lower() in ("1", "true")
+    ),
+    "ATOM_STEP_TIMING_PATH": lambda: _optional_path_env("ATOM_STEP_TIMING_PATH"),
     # While a chunked prefill is in progress, leave up to this many tokens of
     # the step budget to waiting requests (as many as the head of `waiting`
     # would compute), so they are admitted beside the long prefill instead of

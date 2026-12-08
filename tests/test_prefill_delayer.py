@@ -693,6 +693,31 @@ class TestPrefillDecodeInterval:
         assert call(d, pending_tokens=1000, reduce=peer_prefill_ran) is False
         assert d._stat_hold_decode_interval == 1
 
+    @pytest.mark.parametrize("partial_continue", [None, 2])
+    def test_partial_continue_releases_an_unaligned_group(self, partial_continue):
+        # This rank's chunked prefill is in progress; the peer only decodes and
+        # will align in time, so the alignment gate alone would keep holding.
+        d = make_delayer(
+            dp_size=2,
+            prefill_decode_interval=8,
+            partial_continue=partial_continue,
+            ttft_max_ticks=1000,
+            partial_max_ticks=1000,
+            stall_ticks=1000,
+        )
+        skip_first(d)
+        peer = _add_rank({2: 64})
+        d.notify_prefill_executed()
+        allowed = [
+            call(d, pending_tokens=500, has_partial=True, reduce=peer)
+            for _ in range(12)
+        ]
+        if partial_continue is None:
+            assert not any(allowed)
+        else:
+            # held 2 passes; then fires until the next chunk's forward re-arms
+            assert allowed[:3] == [False, False, True]
+
 
 class TestStatsDistinct:
     def test_fill_and_stall_counted_separately(self):

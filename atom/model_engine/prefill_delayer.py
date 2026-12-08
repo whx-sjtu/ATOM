@@ -63,6 +63,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   any_prefill_ran = any rank completed a prefill forward on the previous tick
 
   if any_prefill_ran:                              arm decode interval
+      # partial_continue (ATOM_PREFILL_PARTIAL_CONTINUE): a prefill that left a
+      # chunked prefill in progress arms ATOM_PREFILL_PARTIAL_INTERVAL instead
   if post-prefill decode interval is active and decode exists:
       stall = 0 if the group's work changed;      HOLD
   if n_prefillable == 0:                          FIRE   # nothing to do (vacuous)
@@ -72,6 +74,7 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   if any_queue_hot:                             FIRE   # queue age bound
   if hold_ticks >= ttft_max_ticks:                FIRE   # TTFT bound
   if any_partial and hold_ticks >= partial_max_ticks: FIRE  # partial holds KV — tight bound
+  if any_partial and partial_continue:            FIRE   # next chunk, no coalescing
   # -- adaptive give-up: the group's work stopped changing --
   if G_pending > prev_G_pending or n_prefillable != prev_n_prefillable
      or G_arrived > 0:                            stall = 0
@@ -306,6 +309,7 @@ class PrefillDelayer:
         "kv_high_watermark",
         "max_num_batched_tokens",
         "max_queue_ms",
+        "partial_continue",
         "partial_max_ticks",
         "prefill_decode_interval",
         "prefill_decode_interval_busy",
@@ -331,6 +335,7 @@ class PrefillDelayer:
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
         prefill_decode_interval_partial: int | None = None,
+        partial_continue: int | None = None,
         prefill_decode_interval_busy: int | None = None,
         busy_queue: int = 2,
         exchange_prefill_costs: bool = False,
@@ -398,6 +403,10 @@ class PrefillDelayer:
         # The interval armed instead while a chunked prefill is in progress
         # (`has_partial` on the arming tick); None keeps the one interval. Only
         # meaningful with an interval: at least 1 pass, at most the interval.
+        # partial_continue N replaces it with N, and then the next chunk fires
+        # once those N passes end instead of waiting on the coalescer.
+        if partial_continue is not None:
+            prefill_decode_interval_partial = partial_continue
         if prefill_decode_interval_partial is not None and prefill_decode_interval:
             prefill_decode_interval_partial = min(
                 prefill_decode_interval, max(1, prefill_decode_interval_partial)
@@ -405,6 +414,9 @@ class PrefillDelayer:
         else:
             prefill_decode_interval_partial = None
         self.prefill_decode_interval_partial = prefill_decode_interval_partial
+        self.partial_continue = (
+            partial_continue is not None and prefill_decode_interval_partial is not None
+        )
         # The interval armed instead when at least `busy_queue` requests wait
         # on the arming tick. Local (DP=1) only: the queue length is this
         # rank's, so under DP the ranks would arm different countdowns.
@@ -538,6 +550,7 @@ class PrefillDelayer:
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
             f"prefill_decode_interval_partial={self.prefill_decode_interval_partial} "
+            f"partial_continue={self.partial_continue} "
             f"prefill_decode_interval_busy={self.prefill_decode_interval_busy}"
             f"@{self.busy_queue} "
             f"cost_gate={self._cost_gate} "
@@ -833,7 +846,9 @@ class PrefillDelayer:
             return self._fire("ttft", g_pending)
         if self.admit_policy == "adaptive":
             return self._adapt_decide(reduced, g_running_dec, g_pending)
-        if any_partial and self._hold_ticks >= self.partial_max_ticks:
+        if any_partial and (
+            self.partial_continue or self._hold_ticks >= self.partial_max_ticks
+        ):
             return self._fire("partial", g_pending)
 
         # Stall: the group's work stopped changing, so more waiting will not
