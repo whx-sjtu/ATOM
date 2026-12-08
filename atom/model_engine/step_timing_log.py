@@ -13,8 +13,11 @@ Columns:
   pre_seqs    prefill sequences; pre_tokens their new (computed) tokens
   partial     prefill chunks that are not their sequence's last
   ms          the step: schedule() through postprocess, host wall clock
-  fwd_ms      its forward call, which returns after the workers' output (the
-              engine's own sync point: nothing here syncs the device)
+  fwd_ms      its forward call (nothing here syncs the device). With deferred
+              output (`defers_output`: on unless PP or a recurrent-state P/D
+              producer) the call returns once the PREVIOUS step's ids reach
+              the host, so on a GPU-bound loop a row mostly times the previous
+              step's GPU work: a prefill's lands largely in the next row.
   save        LMCache saves this step dispatched (KV requests + state stores)
   load        LMCache loads this step dispatched (KV requests + state loads)
   ckpt        HBM state checkpoints the step writes (stores before the

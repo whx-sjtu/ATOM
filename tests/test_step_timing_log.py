@@ -72,6 +72,8 @@ def test_summary_post_prefill_excess():
     s = S.summarize(rows, rows_bucket=32)
     assert s["far_median_ms"] == {160: 48.0}
     assert s["prefill"][16384][0] == 1
+    # the prefill row + the next row's gap and ms (deferred output's GPU tail)
+    assert s["prefill_with_next"][16384][1] == 900.0 + 1.0 + 133.0
     one, two = s["after_prefill"][1], s["after_prefill"][2]
     assert (one["n"], one["mean_excess_ms"], one["with_save"]) == (1, 85.0, 1)
     assert two["mean_excess_ms"] == 12.0

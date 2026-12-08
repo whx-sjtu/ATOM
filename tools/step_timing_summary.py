@@ -5,7 +5,11 @@
 
 Prints, over steps whose end lies in [t0, t1] (monotonic seconds, default all):
   1. decode-only step ms by decode-rows bucket;
-  2. prefill / mixed step ms by new-token bucket (powers of two);
+  2. prefill / mixed step ms by new-token bucket (powers of two), and +next:
+     the step through the end of the step after it (deferred output puts most
+     of a prefill's GPU time in that next row, see step_timing_log.py), so
+     with deferred output read +next as the prefill's cost, +1 below as its
+     GPU tail and +2 as the first decode forward after it;
   3. the decode-only steps 1, 2, 3 steps after a step with prefill: their ms
      minus the median ms of the "far" decode steps (3 or more steps from any
      prefill, either side) with the same rows bucket, and how many of them
@@ -78,10 +82,14 @@ def summarize(rows, rows_bucket=32):
     far_gap_med = {b: statistics.median(v) for b, v in far_gap.items()}
 
     prefill = defaultdict(list)
-    for r, p in zip(rows, is_pre):
+    with_next = defaultdict(list)
+    for i, (r, p) in enumerate(zip(rows, is_pre)):
         if p:
             b = 1 << max(0, int(r["pre_tokens"]) - 1).bit_length()
             prefill[b].append(r["ms"])
+            if i + 1 < len(rows):
+                nxt = rows[i + 1]
+                with_next[b].append(r["ms"] + nxt["gap_ms"] + nxt["ms"])
 
     post = {}
     for k in range(1, FAR + 1):
@@ -113,6 +121,7 @@ def summarize(rows, rows_bucket=32):
         "decode": {b: _stats(v) for b, v in sorted(decode.items())},
         "far_median_ms": dict(sorted(far_med.items())),
         "prefill": {b: _stats(v) for b, v in sorted(prefill.items())},
+        "prefill_with_next": {b: _stats(v) for b, v in sorted(with_next.items())},
         "after_prefill": post,
     }
 
@@ -131,10 +140,16 @@ def report(s, rows_bucket):
     out += [
         "",
         "steps with prefill by new tokens",
-        "  tokens<=      n    mean_ms  p50_ms  p90_ms",
+        "  tokens<=      n    mean_ms  p50_ms  p90_ms  +next_mean  +next_p50",
     ]
     for b, (n, mean, p50, p90) in s["prefill"].items():
-        out.append(f"  {b:8d} {n:6d} {mean:9.2f} {p50:7.2f} {p90:7.2f}")
+        nx = s["prefill_with_next"].get(b)
+        nx_s = f"{nx[1]:10.2f} {nx[2]:9.2f}" if nx else "         -         -"
+        out.append(f"  {b:8d} {n:6d} {mean:9.2f} {p50:7.2f} {p90:7.2f} {nx_s}")
+    out.append(
+        "  deferred output: a row mostly times the previous step's GPU work, so"
+        " +next is the prefill's cost, +1 below its GPU tail, +2 the first decode"
+    )
     out += [
         "",
         f"decode-only steps k after a prefill step, excess over far (>= {FAR}) decode steps, same rows",
