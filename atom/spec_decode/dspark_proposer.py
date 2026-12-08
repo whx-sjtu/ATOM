@@ -16,6 +16,7 @@ from atom.spec_decode.drafter import (
     aux_blocks,
     pcp_aux_rows,
 )
+from atom.spec_decode.dspark_fused_prep import write_ring_tags
 from atom.spec_decode.dspark_lossless import DSparkLossless
 from atom.spec_decode.dspark_verify import VerifyScheduler
 from atom.utils import envs
@@ -143,6 +144,7 @@ class DSparkProposer(Drafter):
         self.dcp_world_size = get_dcp_world_size()
         self.dcp_rank = get_dcp_rank()
         self._fused_block_meta = envs.ATOM_DSPARK_FUSED_BLOCK_META
+        self._fused_draft_prep = envs.ATOM_DSPARK_FUSED_DRAFT_PREP
         if self._with_draft:
             self._init_draft_block_buffers()
 
@@ -875,6 +877,9 @@ class DSparkProposer(Drafter):
             positions = positions.index_select(0, idx_d)
         self.model.write_context_kv(taps, positions, slots)
         store = runner.dspark_ring_tag_store
+        if self._fused_draft_prep:
+            write_ring_tags(store, slots, positions)
+            return
         dump = store.shape[0] - 1
         store.index_copy_(
             0, torch.where(slots >= 0, slots, dump), positions.to(torch.int32)
@@ -1059,11 +1064,12 @@ class DSparkProposer(Drafter):
         # own metadata (causal defaults True), so this never leaks back.
         attn_metadata.causal = False
         fused = self._fused_block_meta_applies(forward_context)
+        ring_fused = self._fused_ring_meta_applies(forward_context)
 
         # Filled for the PADDED batch: the backbone runs the pad rows too, so
         # they need positions to embed and rotate.
         block_positions = self._blk_positions[:running_bs]
-        if not fused:
+        if not (fused or ring_fused):
             torch.add(
                 anchor_positions.view(running_bs, 1),
                 self._blk_offsets.view(1, T),
@@ -1111,16 +1117,23 @@ class DSparkProposer(Drafter):
         if getattr(self.model, "window_ring", None) is not None:
             # The block reads and writes the requests' rings, not the table.
             ctx_lens = self._blk_ctx_lens[:running_bs]
-            ctx_lens.copy_(anchor_positions + (1 + T))
-            self.model.prepare_ring_block(
+            ring_args = (
                 self.runner.forward_vars["draft_ring_slots"].gpu[:running_bs],
                 anchor_positions,
                 block_positions,
                 slots,
+            )
+            tag_args = (
                 scheduled_bs,
                 self.runner.dspark_ring_tag[0],
                 self.runner.dspark_ring_tag_store,
             )
+            if ring_fused:
+                # Block positions and ctx_lens too, in the same launch.
+                self.model.prepare_ring_block_fused(*ring_args, ctx_lens, *tag_args)
+            else:
+                ctx_lens.copy_(anchor_positions + (1 + T))
+                self.model.prepare_ring_block(*ring_args, *tag_args)
             attn_metadata.slot_mapping = slots.view(-1)
             attn_metadata.block_tables = block_tables
             attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
@@ -1268,6 +1281,13 @@ class DSparkProposer(Drafter):
             self._fused_block_meta
             and self._draft_is_dcp_sharded
             and self.model.block_attention_is_mla
+            and self._bound_draft_k_cache(forward_context) is not None
+        )
+
+    def _fused_ring_meta_applies(self, forward_context) -> bool:
+        return (
+            self._fused_draft_prep
+            and getattr(self.model, "ring_block_fusable", False)
             and self._bound_draft_k_cache(forward_context) is not None
         )
 

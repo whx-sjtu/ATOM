@@ -48,6 +48,8 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.spec_decode.dspark_fused_prep import fill_ring_block_fused
+
 logger = logging.getLogger("atom")
 
 HEAD_DIM = 64
@@ -425,6 +427,45 @@ class DSparkGQAWindowFlyDSLRingRead:
             scheduled_bs,
             self.window,
             self.ring_tokens,
+            self.block_size,
+            self._seq_lens,
+            self._kmin,
+            self._tables,
+        )
+
+    def prepare_ring_fused(
+        self,
+        row_slots,  # [bs]
+        anchors,  # [bs] each request's last context position
+        block_positions,  # [bs, T] out
+        slots,  # [bs, T] out: the block rows' ring slots
+        ctx_lens,  # [bs] out
+        scheduled_bs: int,
+        tags,  # [state slots, R] int32
+        tag_store,  # tags' flat storage, one dump element past them
+        pages: int,
+    ) -> None:
+        """`KimiK3DSparkGQASWA.prepare_ring_block` with this read's
+        `prepare_ring` and the block positions and ctx_lens the proposer
+        fills, in one launch (`dspark_fused_prep`)."""
+        if (
+            pages * self.block_size != self.ring_tokens
+            or tags.shape[1] != self.ring_tokens
+        ):
+            raise ValueError(
+                f"ring of {pages} pages of {self.block_size} and tags of "
+                f"{tags.shape[1]}, built for {self.ring_tokens} tokens"
+            )
+        fill_ring_block_fused(
+            row_slots,
+            anchors,
+            block_positions,
+            slots,
+            ctx_lens,
+            scheduled_bs,
+            tags,
+            tag_store,
+            self.window,
             self.block_size,
             self._seq_lens,
             self._kmin,

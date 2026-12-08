@@ -75,6 +75,7 @@ from atom.models.kimi_k3_dspark import KimiK3DSparkShardedHead
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
+from atom.spec_decode.dspark_fused_prep import saturate_kv
 from atom.spec_decode.dspark_window_ring import (
     dspark_window_ring,
     ring_block_slots,
@@ -155,6 +156,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
 
         self.kv = KVCacheBinding(layer_num)
         self.block_attn = None
+        self._fused_saturate = envs.ATOM_DSPARK_FUSED_DRAFT_PREP
 
     def use_block_read(self, block_attn) -> None:
         """Read the block through `block_attn`, and bind only a pool it was
@@ -204,8 +206,11 @@ class KimiK3DSparkGQAAttention(nn.Module):
             # once -- would carry for the request's life. Saturate, as the read
             # does for q.
             fmax = torch.finfo(k_cache.dtype).max
-            k = k.clamp(-fmax, fmax)
-            v = v.clamp(-fmax, fmax)
+            if self._fused_saturate:
+                k, v = saturate_kv(k, v, fmax)
+            else:
+                k = k.clamp(-fmax, fmax)
+                v = v.clamp(-fmax, fmax)
         aiter.reshape_and_cache_flash(
             k.view(-1, self.num_kv_heads, self.head_dim),
             v.view(-1, self.num_kv_heads, self.head_dim),
@@ -680,6 +685,38 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
         avail = ring_window_avail(tags, row_slots, anchors, ring.window)
         self._block_attn.prepare_ring(
             row_slots, block_positions, avail, scheduled_bs, ring.pages
+        )
+
+    @property
+    def ring_block_fusable(self) -> bool:
+        """Whether `prepare_ring_block_fused` serves this draft's block read."""
+        return self.window_ring is not None and hasattr(
+            self._block_attn, "prepare_ring_fused"
+        )
+
+    def prepare_ring_block_fused(
+        self,
+        row_slots,
+        anchors,
+        block_positions,  # [running_bs, T] out
+        slots,
+        ctx_lens,  # [running_bs] out: anchor + 1 + T
+        scheduled_bs: int,
+        tags,
+        tag_store,
+    ) -> None:
+        """`prepare_ring_block`, plus the block positions and ctx_lens, in one
+        launch (``ATOM_DSPARK_FUSED_DRAFT_PREP``)."""
+        self._block_attn.prepare_ring_fused(
+            row_slots,
+            anchors,
+            block_positions,
+            slots,
+            ctx_lens,
+            scheduled_bs,
+            tags,
+            tag_store,
+            self.window_ring.pages,
         )
 
     def prepare_paged_block(

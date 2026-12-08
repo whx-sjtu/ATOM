@@ -1162,6 +1162,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `dspark_swa_flydsl`) instead of aiter unified_attention per block row.
     # Needs ATOM_DSPARK_WINDOW_RING and gfx950. Off by default.
     "ATOM_DSPARK_SWA_FLYDSL": lambda: _flag_env("ATOM_DSPARK_SWA_FLYDSL", "0"),
+    # The DSpark GQA draft's per-step prep in fewer launches
+    # (`dspark_fused_prep`): the FlyDSL ring read's block metadata in one
+    # Triton program instead of ~54 torch launches, the context tag write in
+    # one instead of 5, and K and V's fp8 saturation in one a layer instead
+    # of 2. Same values. Off by default. Read at construction.
+    "ATOM_DSPARK_FUSED_DRAFT_PREP": lambda: _flag_env(
+        "ATOM_DSPARK_FUSED_DRAFT_PREP", "0"
+    ),
     # Kimi-K3 DSpark draft: its MLA layers' BF16 W_K absorb bmm of <= 64 rows per
     # head on gfx950 takes an explicit Triton tile instead of aiter's untuned
     # default. The target's layers keep aiter's. Same output. On by default; 0
