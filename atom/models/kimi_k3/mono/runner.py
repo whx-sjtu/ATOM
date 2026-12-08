@@ -268,6 +268,7 @@ class K3MonoDecodeRunner:
     k1_spread = 0  # ``KdaPreBuild.spread`` of the one-group builds
     k1_tail = MappingProxyType({})  # KdaPreBuild field -> on (``K1_KDA_TAIL_ENVS``)
     k1_w_lines = False  # ``kda.w_line_at``'s switch
+    k1_wi_rt = False  # ``KdaPreBuild.wi_rt`` on every K1 build
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
     timelines = MappingProxyType(
@@ -282,6 +283,7 @@ class K3MonoDecodeRunner:
         self.k1_w_ahead = _agree_k1_w_ahead(group)
         self.k1_spread = _agree_k1_spread(group)
         self.k1_w_lines = _agree_env("ATOM_MONO_K1_W_LINES", group)
+        self.k1_wi_rt = _agree_env("ATOM_MONO_K1_WI_RT", group)
         self.k1_tail = {
             name: _agree_env(env, group) for env, name in K1_KDA_TAIL_ENVS.items()
         }
@@ -545,7 +547,9 @@ class K3MonoDecodeRunner:
                 out_eps=p.kda.seam.out_eps,
                 onorm_eps=p.kda.onorm_eps,
                 lower_bound=p.kda.lower_bound,
-                write_idx=p.kda.write_idx,
+                # wi_rt: a block-write layer shares its blocks' plain build
+                write_idx=-1 if self.k1_wi_rt else p.kda.write_idx,
+                wi_rt=self.k1_wi_rt,
                 replay_cap=self.replay_cap,
                 replay_window=window,
                 timeline=bool(self.timelines),

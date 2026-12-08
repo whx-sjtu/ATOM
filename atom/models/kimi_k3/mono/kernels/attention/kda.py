@@ -44,7 +44,12 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.kimi_k3.mono.config import TOKEN_GROUP, group_rows, groups
+from atom.models.kimi_k3.mono.config import (
+    ATTN_RES_BLOCK,
+    TOKEN_GROUP,
+    group_rows,
+    groups,
+)
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
@@ -367,6 +372,13 @@ class KdaPreBuild:
     # MFMAs either way. Which a width takes: ``w_line_at``
     w_paired: bool = field(default=False, metadata={"sym": "wp"})
     w_cached: bool = field(default=False, metadata={"sym": "wc"})
+    # The block-write store's block from the launch's ``layer`` (a layer
+    # ``l`` with ``l % ATTN_RES_BLOCK == 0`` writes block ``l //
+    # ATTN_RES_BLOCK``, ``config.layer_block``) instead of ``write_idx``, so a
+    # block-write layer runs its blocks' plain build: one code object fewer a
+    # block, each one cold (I-fetch from memory) at its one launch a step.
+    # The same store of the same values (``ATOM_MONO_K1_WI_RT``)
+    wi_rt: bool = field(default=False, metadata={"sym": "wr"})
 
 
 KDA_TAIL = ("own_qk", "early_in", "cs_late")
@@ -398,6 +410,7 @@ _UNNAMED_DEFAULT = {
     "spread": 0,
     "w_paired": False,
     "w_cached": False,
+    "wi_rt": False,
 }
 
 
@@ -612,6 +625,15 @@ def slice_compute(c, task, ld):
                     bf4_words(pre),
                     rsrc(a["blocks"]),
                     (t * a["blk_sm"] + c["write_idx"] * a["blk_sr"] + col) // 2,
+                )
+        # ... or the block ``KdaPreBuild.wi_rt`` reads off the launch's layer
+        if const_expr(c.get("write_rt") is not None):
+            widx, writes = c["write_rt"]
+            if live & is_pre & writes:
+                bo.buffer_store(
+                    bf4_words(pre),
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + widx * a["blk_sr"] + col) // 2,
                 )
         v = [
             live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
@@ -2085,6 +2107,7 @@ def build(key: KdaPreBuild):
     assert (xl_words + red1_words) * 4 + LDS_FIXED <= LDS_LIMIT, "x staging exceeds LDS"
     assert not key.spread or G == 1, "spread: one token group"
     assert G == 1 or not (key.w_paired or key.w_cached), "w_paired / w_cached: 1 group"
+    assert not (key.wi_rt and key.write_idx >= 0), "wi_rt: the block from layer"
 
     if key.spread:
 
@@ -2257,6 +2280,8 @@ def build(key: KdaPreBuild):
         }
         for region in regions:
             c[region] = sreg(scratch, lay[region][0], region)
+        if const_expr(key.wi_rt):
+            c["write_rt"] = (layer // ATTN_RES_BLOCK, layer % ATTN_RES_BLOCK == 0)
         if const_expr(key.spread):
             c["red1"] = gl.red1.ptr
         on, tls = key.timeline, lds.tls.ptr

@@ -977,6 +977,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # as whole 128 B lines, cached or paired by width (kda.w_line_at), not half
     # lines nontemporal. The same operands, the same sums. 0 off
     "ATOM_MONO_K1_W_LINES": lambda: os.getenv("ATOM_MONO_K1_W_LINES", "0") == "1",
+    # Kimi-K3 mono K1: a block-write layer's block from the launch's layer id, so
+    # it runs its blocks' plain build (kda.KdaPreBuild.wi_rt): 8 K1 code objects
+    # a width instead of 15. Same store, same values. Same on every TP rank.
+    "ATOM_MONO_K1_WI_RT": lambda: os.getenv("ATOM_MONO_K1_WI_RT", "0") == "1",
     # gfx950 mono mailbox retry spacing in s_sleep units (1..127, unset: 16).
     # Read and checked by atom/mono/polling.py at import, which needs no ATOM
     # import; 1 restores the pre-backoff polling (ROCm/ATOM#3369).
