@@ -206,6 +206,19 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         self.__dict__.setdefault("_step_extended", set()).add(str(seq.id))
         return reach
 
+    def _defer_decode_save(self, seq: Any) -> bool:
+        """OFFLOAD_MP_DEFER_DECODE_SAVE: a decoding request's save waits for
+        the request to finish. The server's copy then runs between requests
+        instead of under the first decode steps; until then the request owns
+        its blocks and checkpoint, as any running request does."""
+        if (
+            not envs.OFFLOAD_MP_DEFER_DECODE_SAVE
+            or getattr(seq, "status", None) != SequenceStatus.RUNNING
+        ):
+            return False
+        self._perf_bump("save_deferred_steps")
+        return True
+
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
         matched = super().get_num_new_matched_tokens(seq)
         sid = str(seq.id)
