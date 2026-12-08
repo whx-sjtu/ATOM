@@ -141,3 +141,45 @@ def test_a_restore_pairs_with_its_save_and_sees_unwritten_and_poisoned_blocks(
     assert _records(tmp_path, "load")[-1]["poisoned"] == [0, 1]
     # The inversion lives in the record only: the served KV is restored.
     assert torch.equal(page[24], page[3])  # chunk 1 starts at block 24 (from 3)
+
+
+def test_an_image_unit_is_one_row_over_its_region_aliases(tmp_path, monkeypatch):
+    """Two PAGE regions; image ordinal 1 aliases both regions of its unit,
+    ordinal 2 a 4-byte prefix of the first (a partial final ordinal)."""
+    monkeypatch.setenv("ATOM_LMCACHE_KVCHECK_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        kvcheck.torch.cuda, "Stream", lambda: SimpleNamespace(wait_event=id)
+    )
+    monkeypatch.setattr(kvcheck.torch.cuda, "Event", _Done)
+    monkeypatch.setattr(kvcheck.torch.cuda, "stream", lambda _s: nullcontext())
+    a = torch.randint(0, 256, (8, 16), dtype=torch.uint8)
+    b = torch.randint(0, 256, (8, 8), dtype=torch.uint8)
+    tensors = (a, b, a.view(8, 1, 16), b.view(8, 1, 8), a.view(8, 1, 16)[:, :, :4])
+    groups = [(0, (0,)), (0, (1,)), (1, (2,)), (1, (3,)), (2, (4,))]
+    layout = SimpleNamespace(
+        tensors=tensors,
+        kernel_groups=[
+            SimpleNamespace(engine_group_id=g, tensor_indices=i) for g, i in groups
+        ],
+    )
+    check = kvcheck.KVCheck(layout, 0, block_size=2, chunk=4)
+    req = SimpleNamespace(token_ids=list(range(8)))
+
+    def digests(name):
+        check.note("save", name, req, 0, 8, [[0, 1, 2, 3], [-1, 5], [-1, 6]])
+        check.flush()
+        record = _records(tmp_path, "save")[-1]
+        assert len(record["page"]["0"]) == 2 and set(record["image"]) == {"1", "2"}
+        return record
+
+    base = digests("s0")
+    b[5, 7] ^= 1  # ordinal 1's second region
+    one = digests("s1")
+    a[6, 10] ^= 1  # past ordinal 2's prefix: not transferred, not digested
+    two = digests("s2")
+    a[6, 2] ^= 1
+    three = digests("s3")
+    assert one["page"] == base["page"] and one["image"]["2"] == base["image"]["2"]
+    assert one["image"]["1"] != base["image"]["1"]
+    assert two["image"] == one["image"]
+    assert three["image"]["2"] != two["image"]["2"]

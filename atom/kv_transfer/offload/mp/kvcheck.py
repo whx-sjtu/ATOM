@@ -99,6 +99,12 @@ class KVCheck:
         # Engine group per tensor: 0 = PAGE, 1 + j = image ordinal j.
         self.groups = [group[i] for i in range(len(self.tensors))]
         self.page = [i for i, g in enumerate(self.groups) if g == 0]
+        # Image ordinal aliases by engine group, digested as one row per unit:
+        # one per alias was ~3000 digests (K3.1: 63 units x 48 regions) a note.
+        self.images: dict[int, list[int]] = {}
+        for i, g in enumerate(self.groups):
+            if g:
+                self.images.setdefault(g, []).append(i)
         self.rank, self.chunk = rank, chunk
         self.blocks_per_chunk = chunk // block_size
         self.path = os.path.join(self.dir, f"rank{rank}.jsonl")
@@ -146,15 +152,18 @@ class KVCheck:
                 self.tensors[self.page[0]][block].bitwise_not_()
                 poisoned = [self.page[0], mid]
             parts, layout = [], []
-            for i, g in enumerate(self.groups):
-                ids = [b for b in groups[g] if b >= 0] if g < len(groups) else []
-                if not ids:
-                    continue
-                rows = count if g == 0 else 1
+            runs = block_runs(groups[0])
+            for i in self.page:
                 t = self.tensors[i]
-                x = torch.cat([t[s:e] for s, e in block_runs(ids)]).reshape(rows, -1)
+                x = torch.cat([t[s:e] for s, e in runs]).reshape(count, -1)
                 parts.append(digest_rows(x, self.weights))
-                layout.append([i, rows])
+                layout.append(["page", i, count])
+            for g, members in self.images.items():
+                units = [b for b in groups[g] if b >= 0] if g < len(groups) else []
+                for unit in units:  # one, at the final chunk
+                    x = torch.cat([self.tensors[i][unit].reshape(-1) for i in members])
+                    parts.append(digest_rows(x.reshape(1, -1), self.weights))
+                    layout.append(["image", g, 1])
             if poisoned is not None:
                 # Undone once copied into the digest: inverted FP8 KV is NaN, and
                 # the request decodes on it next (a NaN MoE route can fault).
@@ -186,16 +195,16 @@ class KVCheck:
                 self.stream.wait_event(event)
                 values = digests.cpu().tolist()
             page, image, row = {}, {}, 0
-            for i, rows in meta.pop("layout"):
+            for kind, key, rows in meta.pop("layout"):
                 cells = [
                     f"{a & _MASK:016x}{b & _MASK:016x}"
                     for a, b in values[row : row + rows]
                 ]
                 row += rows
-                if self.groups[i] == 0:
-                    page[str(i)] = cells
+                if kind == "page":
+                    page[str(key)] = cells
                 else:
-                    image[str(i)] = cells[0]
+                    image[str(key)] = cells[0]
             meta.update(page=page, image=image)
             self._write(meta)
         self.pending = waiting
