@@ -1748,6 +1748,21 @@ def test_resident_rows_link_only_where_every_reader_reads_rows(
         assert site.resident_from == (moe.prefix if moe and moe.resident_rows else "")
 
 
+@pytest.mark.parametrize("sdma", ["0", "1"])
+def test_resident_rows_link_the_prefetch_only_under_sdma(monkeypatch, sdma):
+    """Off, no residual mix looks up a following block (the off path as before)."""
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_RESIDUAL", "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA", sdma)
+    model, config = _resident_model(monkeypatch, [DENSE, MOE, MOE, MOE])
+    kimi.KimiLinearModel._init_resident_rows(model, config)
+    nexts = [
+        getattr(layer.block_sparse_moe, "next_moe_prefix", "")
+        for layer in model.layers[1:]
+    ]
+    want = ["layers.2.mlp", "layers.3.mlp", ""] if sdma == "1" else [""] * 3
+    assert nexts == want
+
+
 @pytest.mark.parametrize("case", ["off", "tbo", "pp", "plugin"])
 def test_resident_rows_link_nothing_outside_one_eager_stage(monkeypatch, case):
     monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_RESIDUAL", "0" if case == "off" else "1")
