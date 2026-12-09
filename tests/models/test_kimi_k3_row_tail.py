@@ -57,8 +57,8 @@ class _Collectives:
         # Round the exact sum once for both all-reduce and reduce-scatter.
         return torch.stack(self._exchange(rank, x)).double().sum(0).to(x.dtype)
 
-    def gather(self, rank, x):
-        return torch.cat(self._exchange(rank, x))
+    def gather(self, rank, x, dim=0):
+        return torch.cat(self._exchange(rank, x), dim)
 
 
 @pytest.fixture
@@ -77,7 +77,8 @@ def ranks(monkeypatch):
         reduce_scatter_tensor=reduce_scatter_tensor,
         all_gather=all_gather,
         device_communicator=SimpleNamespace(
-            all_gather=lambda x, dim: all_gather(x, dim=dim),
+            # Any dim: the shared-rows tail gathers down_proj by columns.
+            all_gather=lambda x, dim: local.comm.gather(local.rank, x, dim),
             ca_comm=SimpleNamespace(
                 disabled=False, should_custom_rs=lambda x, dim: True
             ),
@@ -2433,3 +2434,264 @@ def test_mega_prefill_needs_the_merged_front(logged, monkeypatch):
     for (want, want_log), (out, log) in zip(base, logged(forward)):
         assert log == want_log
         assert all(torch.equal(a, b) for a, b in zip(out, want))
+
+
+class _SharedLinear:
+    """A shared-expert linear stub holding its TP shard as `weight`; it passes
+    its input through, the block's `shared_experts.fn` does the math."""
+
+    bias = None
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def __call__(self, x):
+        return x
+
+    def supports_out(self):
+        return True
+
+
+def _shared_act(x):
+    gate, up = x.float().chunk(2, -1)
+    return (nn.functional.silu(gate) * up).to(x.dtype), None
+
+
+def _real_shared(blocks, dtype=torch.bfloat16):
+    """One [I, H] shared MLP split over the blocks' ranks as KimiMLP holds it
+    (gate_up rows [gate_r; up_r], down_proj columns r); each rank's partial
+    (`fn`) is its shard's math. Returns the whole (gate_up, down)."""
+    gen = torch.Generator().manual_seed(7)
+    inter, step = HIDDEN, HIDDEN // WORLD
+    gate_up = (torch.randn(2 * inter, HIDDEN, generator=gen) / HIDDEN**0.5).to(dtype)
+    down = (torch.randn(HIDDEN, inter, generator=gen) / inter**0.5).to(dtype)
+    for rank, block in enumerate(blocks):
+        cols = slice(rank * step, (rank + 1) * step)
+        w_gate_up = torch.cat([gate_up[:inter][cols], gate_up[inter:][cols]])
+        w_down = down[:, cols].contiguous()
+        shared = block.shared_experts
+        shared.gate_up_proj = _SharedLinear(w_gate_up)
+        shared.down_proj = _SharedLinear(w_down)
+        shared.act_fn = _shared_act
+        shared.fn = _logs(
+            "shared_experts",
+            lambda x, gu=w_gate_up, d=w_down: _shared_act(x @ gu.t())[0] @ d.t(),
+        )
+    return gate_up, down
+
+
+def test_shared_rows_is_off_unless_1(monkeypatch):
+    monkeypatch.delenv("ATOM_KIMI_K3_SHARED_ROWS", raising=False)
+    monkeypatch.delenv("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", raising=False)
+    assert kimi.envs.ATOM_KIMI_K3_SHARED_ROWS is False
+    assert kimi.envs.ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS == 12288
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS", "1")
+    assert kimi.envs.ATOM_KIMI_K3_SHARED_ROWS is True
+
+
+@pytest.mark.parametrize("tokens", [13, 16])
+def test_shared_on_rows_is_the_whole_shared_mlp(ranks, monkeypatch, tokens):
+    """The gathered gate_up rows and down_proj columns line up: each rank's
+    rows get down(act(gate_up(x))) of the whole MLP, which is also the sum of
+    the ranks' TP partials (FP32 here: only the summation order differs)."""
+    blocks = [_block(_weights(), rank, []) for rank in range(WORLD)]
+    gate_up, down = _real_shared(blocks, torch.float32)
+    monkeypatch.setattr(
+        kimi, "tgemm", SimpleNamespace(mm=lambda x, w, otype: x @ w.t())
+    )
+    x = torch.randn(tokens, HIDDEN, generator=torch.Generator().manual_seed(1))
+
+    def on_rank(rank):
+        rows = sequence_parallel.SequenceParallel(tokens, WORLD, rank, custom=True)
+        return blocks[rank]._shared_on_rows(rows.shard(x), rows)
+
+    got = torch.cat(ranks(on_rank))[:tokens].double()
+    x64, gate_up, down = x.double(), gate_up.double(), down.double()
+    gate, up = (x64 @ gate_up.t()).chunk(2, -1)
+    whole = (nn.functional.silu(gate) * up) @ down.t()
+    torch.testing.assert_close(got, whole, rtol=1e-5, atol=1e-6)
+    partials = sum(
+        _shared_act(x @ shared.gate_up_proj.weight.t())[0] @ shared.down_proj.weight.t()
+        for shared in (block.shared_experts for block in blocks)
+    )
+    torch.testing.assert_close(got, partials.double(), rtol=1e-5, atol=1e-6)
+
+
+def _shared_rows_forward(monkeypatch, layer_num):
+    """A row-sharded layer per rank as served (custom collectives, latent
+    rows, S1c from any row count) with real shared-expert shards."""
+    for name, value in (
+        ("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4"),
+        ("ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", "0"),
+    ):
+        monkeypatch.setenv(name, value)
+    layers = _layers(layer_num)
+    blocks = [layer.block_sparse_moe for layer in layers]
+    _merge_front(monkeypatch, blocks)
+    _real_shared(blocks)
+
+    def forward(rank, inputs):
+        return layers[rank](None, *(x.clone() for x in inputs))
+
+    return forward
+
+
+def _close_to_bf16(got, want):
+    """Within two BF16 steps of the tensor's scale: the shared sum is rounded
+    once instead of per rank, which may move a final rounding by a step."""
+    assert got.shape == want.shape and not got.isnan().any()
+    if want.numel():
+        scale = want.float().abs().max()
+        assert ((got.float() - want.float()).abs() <= 2**-7 * scale).all()
+
+
+def _collectives(log):
+    return [e for e in log if "all_gather" in e[0] or "reduce_scatter" in e[0]]
+
+
+@pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
+@pytest.mark.parametrize("tokens", [13, 16])
+def test_shared_rows_gather_weights_instead_of_the_moe_input(
+    logged, side, monkeypatch, tokens, layer_num
+):
+    """On a step it takes, the main stream issues per layer exactly: the
+    attention reduce-scatter, the router/latent gather, the gate_up and
+    down_proj weight gathers (before the routed experts), the routed
+    reduce-scatter and the residual gather. No gather of the MoE input, no
+    shared experts on every row, nothing on the side stream. Sums as the
+    served tail up to BF16 rounding."""
+    forward = _shared_rows_forward(monkeypatch, layer_num)
+    inputs = _inputs(tokens)
+    served = logged(lambda rank: forward(rank, inputs))
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS", "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", str(tokens))
+    shared_rows = logged(lambda rank: forward(rank, inputs))
+
+    chunk = -(-tokens // WORLD)
+    padded = chunk * WORLD
+    for (want, want_log), (got, log) in zip(served, shared_rows):
+        assert ("side_stream", 0) in want_log
+        assert ("custom_all_gather", chunk) in want_log
+        names = [name for name, _ in log]
+        assert "shared_experts" not in names and "side_stream" not in names
+        assert _collectives(log) == [
+            ("custom_reduce_scatter", padded),
+            ("custom_all_gather", chunk),
+            ("custom_all_gather", 2 * HIDDEN // WORLD),
+            ("custom_all_gather", HIDDEN),
+            ("custom_reduce_scatter", padded),
+            ("custom_all_gather", chunk),
+        ]
+        assert log.index(("custom_all_gather", HIDDEN)) < names.index("experts")
+        _close_to_bf16(got[0], want[0])
+        assert not got[1].any() and not got[2].any()
+
+
+@pytest.mark.parametrize("case", ["off", "below-floor"])
+def test_shared_rows_leave_other_steps_bit_for_bit(logged, side, monkeypatch, case):
+    forward = _shared_rows_forward(monkeypatch, BLOCK)
+    inputs = _inputs(13)
+    base = logged(lambda rank: forward(rank, inputs))
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS", "0" if case == "off" else "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", "14")
+    for (want, want_log), (got, log) in zip(base, logged(lambda r: forward(r, inputs))):
+        assert log == want_log
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "on",
+        "switch-off",
+        "below-floor",
+        "latent-off",
+        "rccl",
+        "mega",
+        "unmerged",
+        "token-graph",
+        "no-row-tail",
+        "fp32-down",
+        "padded-down",
+        "down-without-out",
+    ],
+)
+def test_shared_rows_gate(ranks, monkeypatch, case):
+    """Taken only on an eager row-tail step of at least the floor with the
+    merged latent front, the custom collectives, no MegaMoE and a plain BF16
+    [H, I/tp] down_proj."""
+    tokens = 16
+    for name, value in (
+        ("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4"),
+        ("ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD", "0" if case == "latent-off" else "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "0" if case == "rccl" else "1"),
+        ("ATOM_KIMI_K3_MEGA_MOE_PREFILL", "1" if case == "mega" else "0"),
+        ("ATOM_KIMI_K3_SHARED_ROWS", "0" if case == "switch-off" else "1"),
+        ("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", str(tokens + (case == "below-floor"))),
+    ):
+        monkeypatch.setenv(name, value)
+    block = _block(_weights(), 0, [])
+    _merge_front(monkeypatch, [block])
+    _real_shared([block])
+    down = block.shared_experts.down_proj
+    if case == "unmerged":
+        block.front_proj.merged_weight = None
+    elif case == "token-graph":
+        # The row tail itself records this bucket; the shared rows refuse it.
+        monkeypatch.setenv("ATOM_KIMI_K3_MOE_ROW_SHARD_GRAPH_MIN_TOKENS", "8")
+        _in_graph(monkeypatch)
+        assert block.takes_row_tail(tokens)
+    elif case == "no-row-tail":
+        monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", str(tokens))
+    elif case == "fp32-down":
+        down.weight = down.weight.float()
+    elif case == "padded-down":
+        down.weight = torch.zeros(HIDDEN, 2 * HIDDEN // WORLD, dtype=torch.bfloat16)
+    elif case == "down-without-out":
+        down.supports_out = lambda: False
+    assert block.takes_shared_rows(tokens) is (case == "on")
+
+
+@pytest.mark.parametrize("tokens", [13, 1027])
+def test_shared_rows_keep_the_resident_stack_bit_for_bit(resident, monkeypatch, tokens):
+    """Under the shared rows a resident row tail still changes no output bit,
+    and neither tail gathers its MoE input: per layer only the two weight
+    gathers join the router/latent gather."""
+    for name, value in (
+        ("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4"),
+        ("ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1"),
+        ("ATOM_KIMI_K3_SHARED_ROWS", "1"),
+        ("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", str(tokens)),
+    ):
+        monkeypatch.setenv(name, value)
+    model = resident.build(BLOCK)
+    for i in range(2):
+        blocks = [layers[i].block_sparse_moe for layers in model]
+        _merge_front(monkeypatch, blocks)
+        _real_shared(blocks)
+    inputs = _inputs(tokens)
+    gathered = resident.forward(model, inputs)
+    resident.link(model)
+    kept = resident.forward(model, inputs)
+
+    chunk = -(-tokens // WORLD)
+    for rank, ((want, want_log), (got, log)) in enumerate(zip(gathered, kept)):
+        hidden, aggregate, aux, (residual, _, _, bank) = got
+        assert torch.equal(hidden, want[0]) and not hidden.isnan().any()
+        assert torch.equal(aggregate, want[1]) and torch.equal(aux, want[2])
+        for kept_rows, want_rows in ((residual, want[3][0]), (bank, want[3][3])):
+            assert torch.equal(
+                _owned(tokens, rank, kept_rows), _owned(tokens, rank, want_rows)
+            )
+        for events in (want_log, log):
+            assert "shared_experts" not in [name for name, _ in events]
+            assert events.count(("custom_all_gather", 2 * HIDDEN // WORLD)) == 2
+            assert events.count(("custom_all_gather", HIDDEN)) == 2
+        # Gathered: each layer's router/latent rows and residual; kept: the
+        # router/latent rows, four row mixes and the plain tap's prefix rows.
+        assert want_log.count(("custom_all_gather", chunk)) == 4
+        assert log.count(("custom_all_gather", chunk)) == 7
