@@ -2648,3 +2648,52 @@ def test_pool_io_with_side_rs_stages_the_front_and_routed_rows(
         assert sum(e[0] in gathers for e in want_log) - 1 == sum(
             e[0] in gathers for e in log
         )
+
+
+_ADD3_INTERPRETED = """
+import importlib.util, sys, torch, triton
+spec = importlib.util.spec_from_file_location("add3", sys.argv[1])
+add3 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(add3)
+gen = torch.Generator().manual_seed(0)
+for shape in [(13, 1000), (3, 7168), (5, 4097)]:
+    a, b, c = (
+        (torch.randn(shape, generator=gen)
+         * torch.exp2(torch.randint(-20, 20, shape, generator=gen).float())).bfloat16()
+        for _ in range(3)
+    )
+    a.view(-1)[:7] = torch.tensor([float("inf"), -0.0, 3.38e38, 1.0, 0.0, -1.0, float("nan")])
+    b.view(-1)[:7] = torch.tensor([1.0, 0.0, 3.38e38, 2**-8, -0.0, -(2**-8), 1.0])
+    out = torch.empty_like(a)
+    n = out.numel()
+    add3._add3_kernel[(triton.cdiv(n, add3._BLOCK),)](a, b, c, out, n, BLOCK=add3._BLOCK)
+    want = torch.add(a + b, c)
+    nan = want.isnan()
+    assert torch.equal(nan, out.isnan()) and nan.view(-1)[6], shape  # NaN stays NaN
+    assert torch.equal(out[~nan].view(torch.int16), want[~nan].view(torch.int16)), shape
+    once = (a.float() + b.float() + c.float()).bfloat16()
+    assert not torch.equal(want.view(torch.int16), once.view(torch.int16))
+print("ok")
+"""
+
+
+def test_add3_kernel_rounds_as_the_two_torch_adds():
+    """The add3 kernel, run by Triton's interpreter on CPU, gives the bits of
+    the two BF16 torch adds on wide-exponent inputs with infinities, overflow
+    and signed zeros (and not those of one fp32 sum rounded once); a NaN stays
+    a NaN (its encoding is the canonical 0x7FC0, torch's may keep a payload)."""
+    import os
+    import subprocess
+
+    pytest.importorskip("triton")
+    path = Path(__file__).parents[2] / "atom/model_ops/kimi_k3/add3.py"
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    run = subprocess.run(
+        [sys.executable, "-c", _ADD3_INTERPRETED, str(path)],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert run.returncode == 0 and run.stdout.strip() == "ok", run.stderr[-2000:]
