@@ -144,6 +144,7 @@ K2_FRONT_ENVS = {
     "ATOM_MONO_K2_UG_EARLY": "ug_early",
     "ATOM_MONO_K2_SGU_AHEAD": "sgu_ahead",
     "ATOM_MONO_K2_ROUTE_FAST": "route_fast",
+    "ATOM_MONO_K2_EARLY_DMA": "early_dma",
 }
 
 # K1's KDA tail switches (``k1.KDA_TAIL``): env -> KdaPreBuild field

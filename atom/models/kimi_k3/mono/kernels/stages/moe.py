@@ -769,10 +769,42 @@ def early_units(c, q, klen, ops, ahead=1, groups_of=None, after=None):
         if after is not None and i == n - 1:
             after(g, acc[g])
 
+    if const_expr(c.get("early_dma", False)):
+        # ``early_dma``: DMA_DEPTH units in flight by LDS DMA, a buffer each
+        size = TG * xrow
+        dbufs = [(c["xl"] + b * size // 2, b * size * 2) for b in range(DMA_DEPTH + 1)]
+        xl = fx.Int32(fx.ptrtoint(c["xl"]))
+        # one SGPR a row shape (512 or 1024 columns), each unit an immediate past it
+        halves = sorted({gemv.dma_halves(width(i)) for i, _ in units})
+        base = {h: gemv.dma_base(wave, xl, xrow, h) for h in halves}
+        r = rsrc(src)
+        cpol = " sc1" if cm == CM_DEV else ""
+
+        def issue(u, off):
+            i, g = units[u]
+            gemv.rows_dma(
+                lane, wave, r, rows(g), width(i), HIDDEN, TG * g,
+                q * klen + i * gemv.KGROUP, base[gemv.dma_halves(width(i))], off,
+                xrow, cpol,
+            )  # fmt: skip
+
+        counts = [gemv.dma_count(rows(g), width(i)) for i, g in units]
+        gemv.staged_units_dma(len(units), DMA_DEPTH, dbufs, issue, counts, multiply)
+        return acc
     gemv.staged_units(
         len(units), ahead, bufs, lambda u: unit_loads(*units[u]), store, multiply
     )
     return acc
+
+
+# ``early_dma``: the early GEMVs' units in flight (a 16-row LDS buffer each, plus
+# the one multiplied: ``dma_words``)
+DMA_DEPTH = 3
+
+
+def dma_words():
+    """``early_dma``'s LDS (Int32 words): DMA_DEPTH + 1 unit buffers."""
+    return (DMA_DEPTH + 1) * TG * (gemv.KGROUP + gemv.LDS_PAD) // 2
 
 
 @traced

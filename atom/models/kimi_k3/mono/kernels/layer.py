@@ -154,6 +154,9 @@ class K2Build:
     # chains, its select on every wave (``k2b.stage_route_fast``;
     # ``route_parts`` builds)
     route_fast: bool = field(default=False, metadata={"sym": "rf"})
+    # past one token group, the early GEMVs' x staged by LDS DMA, k2b.DMA_DEPTH
+    # units in flight and no registers (``gemv.staged_units_dma``)
+    early_dma: bool = field(default=False, metadata={"sym": "ed"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
 
@@ -218,6 +221,7 @@ FRONT = (
     "ug_early",
     "sgu_ahead",
     "route_fast",
+    "early_dma",
 )
 # ``early_ahead``'s depth when its switch is on (``front_at``)
 EARLY_AHEAD = 3
@@ -239,7 +243,8 @@ def front_at(rows: int, on) -> dict:
     the router's and latent's); ``ug_early`` where the route table is built
     before the latent's gather (past ``LATQ_FIRST_ROWS``; not at 64 rows,
     whose padding-skipping build may have no ug task); ``sgu_ahead`` past
-    one token group; ``route_fast`` up to ``LATQ_FIRST_ROWS``."""
+    one token group; ``route_fast`` up to ``LATQ_FIRST_ROWS``; ``early_dma``
+    past one token group."""
     return {
         "early_ahead": EARLY_AHEAD if on.get("early_ahead") and groups(rows) > 1 else 0,
         "latq_batch": bool(on.get("latq_batch")) and k2b.latq_passes(rows) > 1,
@@ -248,6 +253,7 @@ def front_at(rows: int, on) -> dict:
         "ug_early": bool(on.get("ug_early")) and LATQ_FIRST_ROWS < rows < 64,
         "sgu_ahead": bool(on.get("sgu_ahead")) and groups(rows) > 1,
         "route_fast": bool(on.get("route_fast")) and rows <= LATQ_FIRST_ROWS,
+        "early_dma": bool(on.get("early_dma")) and groups(rows) > 1,
     }
 
 
@@ -415,9 +421,13 @@ def build(key: K2Build):
     e0 = early_cta0(key)
     stage_lnorm = k2b.stage_lnorm_batched if batched_ln else k2b.stage_lnorm
 
+    xl_words = sg * (xcols + gemv.LDS_PAD) // 2
+    if key.early_dma:
+        xl_words = max(xl_words, k2b.dma_words())
+
     @fx.struct
     class EarlyLds:
-        xl: fx.Array[fx.Int32, sg * (xcols + gemv.LDS_PAD) // 2, 16]
+        xl: fx.Array[fx.Int32, xl_words, 16]
 
     @fx.struct
     class AttnLds:
@@ -530,6 +540,7 @@ def build(key: K2Build):
             "ug_early": key.ug_early,
             "sgu_ahead": key.sgu_ahead,
             "route_fast": key.route_fast,
+            "early_dma": key.early_dma,
             "put": mb.put,
             "put_bf": mb.put_bf,
             "put_words": mb.put_words,

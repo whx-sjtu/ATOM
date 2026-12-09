@@ -4,8 +4,10 @@
 ``ug_early`` (past 15 rows the first ug task's w13 issued under the latent's
 gather), ``sgu_ahead`` (past one token group the shared gate/up's x two units
 ahead), ``route_fast`` (up to 15 rows the route's select on every wave, the
-same floor, candidates and ranks); and ATOM_MONO_K2_FRONT_ODD, which turns
-named front switches on at odd layers only (an A/B inside one run)."""
+same floor, candidates and ranks), ``early_dma`` (past one token group the
+early GEMVs' x staged by LDS DMA, the same LDS rows); and
+ATOM_MONO_K2_FRONT_ODD, which turns named front switches on at odd layers
+only (an A/B inside one run)."""
 
 import random
 from types import SimpleNamespace
@@ -23,7 +25,7 @@ from atom.mono.device.select import BATCH
 from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.runtime.compile import _code_object, kernel_resources, trace
 
-NEW = ("ug_early", "sgu_ahead", "route_fast")
+NEW = ("ug_early", "sgu_ahead", "route_fast", "early_dma")
 
 
 def test_route_fast_words_fit_the_slot_array():
@@ -136,6 +138,44 @@ def test_route_fast_needs_route_parts():
         k2.build(k2.K2Build(tokens=8, nblocks=2, route_fast=True))
 
 
+def k2b_dma_growth(rows):
+    """``early_dma``'s LDS past the default build's: its buffers past ``xl``."""
+    xl = 16 * (moe.gemv.slab_width(moe.HIDDEN, 16) + moe.gemv.LDS_PAD) * 2
+    return max(0, moe.dma_words() * 4 - xl)
+
+
+def test_dma_rows_cover_each_unit_once():
+    """``gemv.rows_dma``: instruction j = wave + WAVES it of a wave moves (row
+    j / halves, half j % halves) into LDS rows below 16 (the unit buffer's);
+    together they cover every (row, half) of the unit, a row past ``rows``
+    taking the last row's copy; a wave's LDS address advances by a fixed step
+    (``dma_base`` + an immediate); a lane's 16 B stay in its row's KGROUP
+    columns."""
+    g = moe.gemv
+    xrow = g.KGROUP + g.LDS_PAD
+    for rows in range(1, 17):
+        for k in (1024, 768, 512):
+            halves = g.dma_halves(k)
+            step = (WAVES // halves) * xrow * 2
+            seen = set()
+            for w in range(WAVES):
+                base = ((w // halves) * xrow + (w % halves) * g.DMA_COLS) * 2
+                for it in range(g.dma_count(rows, k)):
+                    j = w + WAVES * it
+                    lds_row, h = j // halves, j % halves
+                    assert lds_row < 16
+                    assert base + it * step == (lds_row * xrow + h * g.DMA_COLS) * 2
+                    seen.add((min(lds_row, rows - 1), h))
+            assert seen == {(t, h) for t in range(rows) for h in range(halves)}
+            for h in range(halves):
+                for lane in range(64):
+                    col = min(h * g.DMA_COLS + lane * 8, k - 8)
+                    assert 0 <= col <= k - 8
+                    assert h * g.DMA_COLS + lane * 8 + 8 <= g.KGROUP
+    # a wait counts the units in flight past it: within vmcnt's 6 bits
+    assert (moe.DMA_DEPTH - 1) * g.dma_count(16, g.KGROUP) <= 63
+
+
 def _compiled(key):
     launcher = k2.build(key)
     rec = trace(launcher, k2.ABI)
@@ -155,6 +195,8 @@ def _compiled(key):
         (42, 6, "ug_early"),
         (18, 6, "sgu_ahead"),
         (42, 6, "sgu_ahead"),
+        (24, 6, "early_dma"),
+        (42, 6, "early_dma"),
     ],
 )
 def test_compile_serving_builds(rows, qlen, name, tmp_path, monkeypatch):
@@ -185,7 +227,9 @@ def test_compile_serving_builds(rows, qlen, name, tmp_path, monkeypatch):
     expect = {(18, "sgu_ahead"): (True, False), (42, "sgu_ahead"): (False, True)}
     assert (lean[False], lean[True]) == expect.get((rows, name), (False, False))
     assert seen[True][0] == seen[False][0]
-    assert seen[True][1]["lds"] == seen[False][1]["lds"]
+    # ``early_dma``'s four unit buffers may outgrow the early LDS by a little
+    grow = k2b_dma_growth(rows) if name == "early_dma" else 0
+    assert seen[True][1]["lds"] - seen[False][1]["lds"] == grow
     assert cuda_was_initialized or not torch.cuda.is_initialized()
     print(
         {"rows": rows, name: {a: (r["vgpr"], r["sgpr"]) for a, (_, r) in seen.items()}}
