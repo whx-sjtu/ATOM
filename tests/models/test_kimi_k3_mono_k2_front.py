@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """K2's front switches (``layer.FRONT``, on by default but ``group0_first`` and
-the four of test_kimi_k3_mono_k2_mono_front.py):
+the two of test_kimi_k3_mono_k2_mono_front.py):
 the router's and latent's x staged further ahead (``early_ahead``), two latent
 passes a poll (``latq_batch``), the shared gate/up's x staged after theirs
 (``early_yield``), the router's and latent's group 0 sent before the other
@@ -34,15 +34,11 @@ SYMS = {
     "latq_batch": "lb",
     "early_yield": "ey",
     "group0_first": "gf",
-    "ug_early": "ue",
-    "sgu_ahead": "sa",
     "route_fast": "rf",
     "early_dma": "ed",
 }
 OFF_BY_DEFAULT = {
     "ATOM_MONO_K2_GROUP0_FIRST",
-    "ATOM_MONO_K2_UG_EARLY",
-    "ATOM_MONO_K2_SGU_AHEAD",
     "ATOM_MONO_K2_ROUTE_FAST",
     "ATOM_MONO_K2_EARLY_DMA",
 }
@@ -84,8 +80,6 @@ def test_keys_take_a_switch_where_it_changes_the_code(rows):
     assert key.latq_batch == (moe.latq_passes(rows) > 1)
     assert key.early_yield == (10 <= rows <= 16)
     assert key.group0_first == (17 <= rows <= 48)
-    assert key.ug_early == (16 <= rows <= 63)
-    assert key.sgu_ahead == (rows > 16)
     assert key.route_fast == (rows <= 15)
     assert key.early_dma == (rows > 16)
     assert k2.yield_pays(rows) == (
@@ -153,7 +147,7 @@ def test_compile_keeps_the_front_and_resources(rows, tmp_path, monkeypatch):
     cuda_was_initialized = torch.cuda.is_initialized()
     base = {"batch_polls": True, "route_parts": True, "ln_sq": True}
     # the mono-front switches: test_kimi_k3_mono_k2_mono_front.py
-    front = k2.FRONT[: k2.FRONT.index("ug_early")]
+    front = k2.FRONT[: k2.FRONT.index("route_fast")]
     arms = {
         "off": {},
         **{n: {n: True} for n in front},

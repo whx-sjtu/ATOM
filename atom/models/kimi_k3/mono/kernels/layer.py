@@ -144,12 +144,6 @@ class K2Build:
     # sent once group 0's x is out, the other groups' after theirs
     # (``k2b.early_compute``); at three groups their CTAs from ``E0_PAST``
     group0_first: bool = field(default=False, metadata={"sym": "gf"})
-    # past ``LATQ_FIRST_ROWS``, the first ug task's w13 issued once the route
-    # table is built, under the latent's gather (``k2b.ug_early_loads``)
-    ug_early: bool = field(default=False, metadata={"sym": "ue"})
-    # past one token group, the shared gate/up's x staged two units ahead of
-    # its MFMAs, not one (``k2b.early_compute``)
-    sgu_ahead: bool = field(default=False, metadata={"sym": "sa"})
     # up to ``LATQ_FIRST_ROWS``, where the route is the later of the two
     # chains, its select on every wave (``k2b.stage_route_fast``;
     # ``route_parts`` builds)
@@ -218,8 +212,6 @@ FRONT = (
     "latq_batch",
     "early_yield",
     "group0_first",
-    "ug_early",
-    "sgu_ahead",
     "route_fast",
     "early_dma",
 )
@@ -240,18 +232,13 @@ def front_at(rows: int, on) -> dict:
     only where it changes the code (staging past one token group, two latent
     passes or more) or, ``early_yield``, where it pays (``yield_pays``);
     ``group0_first`` at two or three groups (at four the AttnRes CTAs reach
-    the router's and latent's); ``ug_early`` where the route table is built
-    before the latent's gather (past ``LATQ_FIRST_ROWS``; not at 64 rows,
-    whose padding-skipping build may have no ug task); ``sgu_ahead`` past
-    one token group; ``route_fast`` up to ``LATQ_FIRST_ROWS``; ``early_dma``
-    past one token group."""
+    the router's and latent's); ``route_fast`` up to ``LATQ_FIRST_ROWS``;
+    ``early_dma`` past one token group."""
     return {
         "early_ahead": EARLY_AHEAD if on.get("early_ahead") and groups(rows) > 1 else 0,
         "latq_batch": bool(on.get("latq_batch")) and k2b.latq_passes(rows) > 1,
         "early_yield": bool(on.get("early_yield")) and yield_pays(rows),
         "group0_first": bool(on.get("group0_first")) and 2 <= groups(rows) <= 3,
-        "ug_early": bool(on.get("ug_early")) and LATQ_FIRST_ROWS < rows < 64,
-        "sgu_ahead": bool(on.get("sgu_ahead")) and groups(rows) > 1,
         "route_fast": bool(on.get("route_fast")) and rows <= LATQ_FIRST_ROWS,
         "early_dma": bool(on.get("early_dma")) and groups(rows) > 1,
     }
@@ -537,8 +524,6 @@ def build(key: K2Build):
             "latq_batch": key.latq_batch,
             "early_yield": key.early_yield,
             "group0_first": key.group0_first,
-            "ug_early": key.ug_early,
-            "sgu_ahead": key.sgu_ahead,
             "route_fast": key.route_fast,
             "early_dma": key.early_dma,
             "put": mb.put,
@@ -656,7 +641,6 @@ def build(key: K2Build):
         # (``k2b.mask_lds``); ``latq_first``: the latent, which lands before
         # the route, gathered while the route is still coming
         enter_stage("k2.ug")
-        ug0 = None
         if const_expr(key.latq_first):
             k2b.load_latq(c)
             stamp(on, tls, tid, 12)
@@ -665,15 +649,13 @@ def build(key: K2Build):
         else:
             nu = k2b.load_route(c)
             stamp(on, tls, tid, 11)
-            # ``ug_early``: the first ug task's w13 under the latent's gather
-            ug0 = k2b.ug_early_loads(c, bid, nu)
             k2b.load_latq(c)
             stamp(on, tls, tid, 12)
         if const_expr(skip_padding):
             if nu > 0:
-                k2b.run_ug(c, bid, nu, ug0)
+                k2b.run_ug(c, bid, nu)
         else:
-            k2b.run_ug(c, bid, nu, ug0)
+            k2b.run_ug(c, bid, nu)
         stamp(on, tls, tid, 3)
         # the shared SiTU after ug, on the shared down's CTAs: only the shared
         # down reads it (before ug it held the AttnRes CTAs' ug start back)

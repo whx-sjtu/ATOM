@@ -642,10 +642,8 @@ def early_compute(c, kind, i, q, ops):
         stamp(c["tl_on"], c["tls"], tid, 18)
     if const_expr(groups(s) > 1):
         # ``early_ahead``: the router's and latent's (their weights 28 VGPRs;
-        # the sgu's 112 leave no room for three units: it spilled; two, the
-        # ``sgu_ahead`` builds)
-        sgu = 2 if c.get("sgu_ahead", False) else 1
-        ahead = sgu if kind == 2 else max(1, c.get("early_ahead", 0))
+        # the sgu's 112 leave no room for more rows: it spilled)
+        ahead = 1 if kind == 2 else max(1, c.get("early_ahead", 0))
         flat = [op for sl_ops in ops for op in sl_ops]
         if const_expr(nx != c.get("xflags")):
             # ``group0_first``: group 0 sent, then the other groups' x waited
@@ -1343,30 +1341,14 @@ def claim_ug_task(c, total, r=None, placed=None):
         fx.ptr_store(fx.Int32(task), c["scan"])
 
 
-def ug_early_loads(c, bid, nu):
-    """``ug_early``: CTA bid's first ug task's w13 operands (``run_ug``'s
-    first task, ``ug_loads``), issued right after the route table, so that
-    they land under the latent's gather; else None (``run_ug`` issues them)."""
-    if not c.get("ug_early", False):
-        return None
-    return ug_loads(c, fx.min(BLOCKS - 1 - bid, nu * UG_GROUPS - 1))
-
-
-def first_ug_ops(c, task, last, first):
-    """``run_ug``'s first task's operands: ``first`` (``ug_early_loads``) when
-    already issued, else issued here."""
-    return ug_loads(c, fx.min(task, last)) if first is None else first
-
-
 @traced
-def run_ug(c, bid, nu, first=None):
+def run_ug(c, bid, nu):
     """Every ug task of the step's union: the first round placed (reversed:
     its leftover tasks go to the high CTAs, whose early work ends first), the
     rest from the queue (``ug_place``: all but the last UG_QUEUED rounds
     placed too). A task's weights are in flight under the one before it
     (past the end: the last task's, cache hits), and its claim one task
-    further ahead; ``first``: the first task's, issued already
-    (``ug_early_loads``)."""
+    further ahead."""
     total = nu * UG_GROUPS
     last = total - 1
     task = BLOCKS - 1 - bid
@@ -1374,7 +1356,7 @@ def run_ug(c, bid, nu, first=None):
         placed = fx.max(total // BLOCKS - UG_QUEUED, 1)
         r = fx.Int32(1)
         claim_ug_task(c, total, r, placed)
-        ops = first_ug_ops(c, task, last, first)
+        ops = ug_loads(c, fx.min(task, last))
         gpu.barrier()
         nxt = fx.ptr_load(c["scan"])
         while task < total:
@@ -1388,7 +1370,7 @@ def run_ug(c, bid, nu, first=None):
             ops = ops_n
     else:
         claim_ug_task(c, total)
-        ops = first_ug_ops(c, task, last, first)
+        ops = ug_loads(c, fx.min(task, last))
         gpu.barrier()
         nxt = fx.ptr_load(c["scan"])
         while task < total:

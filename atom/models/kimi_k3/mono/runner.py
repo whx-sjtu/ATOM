@@ -141,8 +141,6 @@ K2_FRONT_ENVS = {
     "ATOM_MONO_K2_LATQ_BATCH": "latq_batch",
     "ATOM_MONO_K2_EARLY_YIELD": "early_yield",
     "ATOM_MONO_K2_GROUP0_FIRST": "group0_first",
-    "ATOM_MONO_K2_UG_EARLY": "ug_early",
-    "ATOM_MONO_K2_SGU_AHEAD": "sgu_ahead",
     "ATOM_MONO_K2_ROUTE_FAST": "route_fast",
     "ATOM_MONO_K2_EARLY_DMA": "early_dma",
 }

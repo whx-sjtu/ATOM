@@ -921,12 +921,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # x is waited for.
     "ATOM_MONO_K2_GROUP0_FIRST": lambda: os.getenv("ATOM_MONO_K2_GROUP0_FIRST", "0")
     == "1",
-    # Kimi K2 front, the same sums, off until its A/B: past 15 rows the first
-    # ug task's w13 issued under the latent's gather.
-    "ATOM_MONO_K2_UG_EARLY": lambda: os.getenv("ATOM_MONO_K2_UG_EARLY", "0") == "1",
-    # Kimi K2 front, the same sums, off until its A/B: past one token group the
-    # shared gate/up's x staged two units ahead, not one.
-    "ATOM_MONO_K2_SGU_AHEAD": lambda: os.getenv("ATOM_MONO_K2_SGU_AHEAD", "0") == "1",
     # Kimi K2 front, the same picks and weights, off until its A/B: up to 15
     # rows the route's select on every wave (route_parts builds).
     "ATOM_MONO_K2_ROUTE_FAST": lambda: os.getenv("ATOM_MONO_K2_ROUTE_FAST", "0") == "1",
@@ -934,7 +928,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # early GEMVs' x staged by LDS DMA (three units in flight, no registers).
     "ATOM_MONO_K2_EARLY_DMA": lambda: os.getenv("ATOM_MONO_K2_EARLY_DMA", "0") == "1",
     # Kimi K2 front A/B within one run (debug): the K2 front switches named
-    # (K2Build fields, comma-separated, e.g. "ug_early,route_fast") on at the
+    # (K2Build fields, comma-separated, e.g. "route_fast,early_dma") on at the
     # layers of every other block of 4 (4..7, 12..15, ..); their builds carry
     # their own kernel symbols.
     "ATOM_MONO_K2_FRONT_AB": lambda: os.getenv("ATOM_MONO_K2_FRONT_AB", ""),

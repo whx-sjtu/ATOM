@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """K2's mono-front switches, each off by default, each the same sums:
-``ug_early`` (past 15 rows the first ug task's w13 issued under the latent's
-gather), ``sgu_ahead`` (past one token group the shared gate/up's x two units
-ahead), ``route_fast`` (up to 15 rows the route's select on every wave, the
-same floor, candidates and ranks), ``early_dma`` (past one token group the
-early GEMVs' x staged by LDS DMA, the same LDS rows); and
-ATOM_MONO_K2_FRONT_AB, which turns named front switches on at every other
-block of 4 layers (an A/B inside one run)."""
+``route_fast`` (up to 15 rows the route's select on every wave, the same
+floor, candidates and ranks), ``early_dma`` (past one token group the early
+GEMVs' x staged by LDS DMA, the same LDS rows); and ATOM_MONO_K2_FRONT_AB,
+which turns named front switches on at every other block of 4 layers (an A/B
+inside one run)."""
 
 import random
 from types import SimpleNamespace
@@ -25,7 +23,7 @@ from atom.mono.device.select import BATCH
 from atom.mono.plan.execution import THREADS, WAVES
 from atom.mono.runtime.compile import _code_object, kernel_resources, trace
 
-NEW = ("ug_early", "sgu_ahead", "route_fast", "early_dma")
+NEW = ("route_fast", "early_dma")
 
 
 def test_route_fast_words_fit_the_slot_array():
@@ -115,9 +113,9 @@ def _runner(front, odd=()):
 def test_front_ab_turns_switches_on_at_its_blocks_only(rows):
     base = {"group0_first": True, "early_ahead": True}
     plain = _runner(base)._k2_keys(rows, 6)
-    keys = _runner(base, ("ug_early", "route_fast"))._k2_keys(rows, 6)
+    keys = _runner(base, ("route_fast", "early_dma"))._k2_keys(rows, 6)
     assert keys[3] == plain[3] == plain[7]
-    want = {**base, "ug_early": True, "route_fast": True}
+    want = {**base, "route_fast": True, "early_dma": True}
     assert keys[7] == _runner(want)._k2_keys(rows, 6)[7]
     assert keys[7] != keys[3]
 
@@ -136,9 +134,9 @@ def test_front_ab_names_front_switches(monkeypatch):
     monkeypatch.setattr(runner, "group_agree", lambda v, group: v)
     monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "")
     assert runner._agree_front_ab(None) == {}
-    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "ug_early,route_fast")
-    assert runner._agree_front_ab(None) == {"ug_early": True, "route_fast": True}
-    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "ug_early,down_peek")
+    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "route_fast,early_dma")
+    assert runner._agree_front_ab(None) == {"route_fast": True, "early_dma": True}
+    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "route_fast,down_peek")
     with pytest.raises(RuntimeError, match="down_peek"):
         runner._agree_front_ab(None)
 
@@ -201,10 +199,7 @@ def _compiled(key):
         (6, 6, "route_fast"),
         (8, 8, "route_fast"),
         (12, 6, "route_fast"),
-        (24, 6, "ug_early"),
-        (42, 6, "ug_early"),
-        (18, 6, "sgu_ahead"),
-        (42, 6, "sgu_ahead"),
+        (18, 6, "early_dma"),
         (24, 6, "early_dma"),
         (42, 6, "early_dma"),
     ],
@@ -213,9 +208,8 @@ def test_compile_serving_builds(rows, qlen, name, tmp_path, monkeypatch):
     """A serving build (the default hand-offs and front, ``group0_first``)
     with the switch, off and on: the same hand-offs and LDS, no scratch or
     VGPR spill after the runner's lean fallback (``runner._lean_k2``,
-    unpaired sgu weights), which ``ug_early`` and ``route_fast`` never need;
-    ``sgu_ahead`` at 18 rows fits paired where its off build does not, past
-    that it needs the fallback."""
+    unpaired sgu weights): ``route_fast`` never needs it; ``early_dma`` at 18
+    rows fits paired where its off build does not."""
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
@@ -234,7 +228,7 @@ def test_compile_serving_builds(rows, qlen, name, tmp_path, monkeypatch):
             acc, r = _compiled(runner._lean_k2(key))
         assert r["scratch"] == r["vgpr_spill"] == 0, (arm, r)
         seen[arm] = (acc, r)
-    expect = {(18, "sgu_ahead"): (True, False), (42, "sgu_ahead"): (False, True)}
+    expect = {(18, "early_dma"): (True, False)}
     assert (lean[False], lean[True]) == expect.get((rows, name), (False, False))
     assert seen[True][0] == seen[False][0]
     # ``early_dma``'s four unit buffers may outgrow the early LDS by a little
