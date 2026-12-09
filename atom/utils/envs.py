@@ -1750,6 +1750,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS": lambda: int(
         os.getenv("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", "12288")
     ),
+    # On those steps the weights are gathered on SDMA copy engines (MORI, as
+    # MegaMoE's; no CU, no collective kernel) instead of the AITER all-gather:
+    # each layer's are posted after the residual gather that opens it, so they
+    # move during the attention, and waited for before the shared GEMMs. One
+    # 264 MB arena (TP8), built on the first such step. Off by default.
+    "ATOM_KIMI_K3_SHARED_ROWS_SDMA": lambda: (
+        os.getenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA", "0") == "1"
+    ),
     # The side reduce on a second pynccl communicator of its own instead of
     # the TP group's. Its RCCL buffers come out of the KV budget. Off by default.
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_OWN_COMM": lambda: (

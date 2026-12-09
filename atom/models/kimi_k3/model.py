@@ -697,6 +697,10 @@ class KimiSparseMoeBlock(nn.Module):
         # Set after load when the next residual mix can read this block's
         # residual by rows (`holds_rows`).
         self.resident_rows = False
+        # The next layer's block (its prefix), set with `resident_rows`: its
+        # shared weights are prefetched after its residual gather
+        # (ATOM_KIMI_K3_SHARED_ROWS_SDMA).
+        self.next_moe_prefix = ""
         if self._use_dispatch_op:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
@@ -1003,7 +1007,16 @@ class KimiSparseMoeBlock(nn.Module):
                 mixed[:real] if gather else rows.owned(mixed),
                 rows.owned(prefix_out),
             )
-        return (rows.gather(mixed) if gather else mixed), prefix_out
+        if gather:
+            mixed = rows.gather(mixed)
+        if self.next_moe_prefix:
+            context = get_current_atom_config().compilation_config
+            following = context.static_forward_context.get(self.next_moe_prefix)
+            if following is not None:
+                # After the residual gather: the next layer's shared weights
+                # move while its attention runs.
+                following.prefetch_shared_weights(tokens)
+        return mixed, prefix_out
 
     def resident_aux(
         self,
@@ -1193,12 +1206,42 @@ class KimiSparseMoeBlock(nn.Module):
         shared = self.shared_experts
         comm = rows.group.device_communicator
         gate_up = shared.gate_up_proj.weight
-        gate_up_rows = tgemm.mm(
-            hidden_rows, comm.all_gather(gate_up, 0), otype=dtypes.bf16
-        )
+        if envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA:
+            whole_gate_up, down_t = self._shared_weight_gather(rows.group).finish(
+                self, gate_up, shared.down_proj.weight
+            )
+        else:
+            whole_gate_up = comm.all_gather(gate_up, 0)
+        gate_up_rows = tgemm.mm(hidden_rows, whole_gate_up, otype=dtypes.bf16)
         act, _ = shared.act_fn(gate_up_rows.view(-1, gate_up.shape[0]))
+        act = act.view(hidden_rows.shape[0], -1)
+        if envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA:
+            # down_proj arrives as [K, N] rows: torch reads any layout.
+            return torch.mm(act, down_t)
         down = comm.all_gather(shared.down_proj.weight, -1)
-        return tgemm.mm(act.view(hidden_rows.shape[0], -1), down, otype=dtypes.bf16)
+        return tgemm.mm(act, down, otype=dtypes.bf16)
+
+    def _shared_weight_gather(self, group):
+        from atom.model_ops.kimi_k3 import shared_weight_gather
+
+        shared = self.shared_experts
+        return shared_weight_gather.get(
+            group, shared.gate_up_proj.weight, shared.down_proj.weight
+        )
+
+    def prefetch_shared_weights(self, num_tokens: int) -> None:
+        """Post this block's shared weights to the SDMA gather when this step
+        takes it (`takes_shared_rows`), for `_shared_on_rows` to wait on.
+        The previous block calls it from the residual mix after its row tail:
+        after its routed reduce-scatter, which every rank enters only after
+        its own wait for and last read of the gather's slots."""
+        if envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA and self.takes_shared_rows(num_tokens):
+            from atom.distributed.sequence_parallel import get_tp_group
+
+            shared = self.shared_experts
+            self._shared_weight_gather(get_tp_group()).start(
+                self, shared.gate_up_proj.weight, shared.down_proj.weight
+            )
 
     def _row_sharded_front(
         self, hidden_states: torch.Tensor, rows, hidden_rows: torch.Tensor | None
@@ -4150,6 +4193,9 @@ class KimiLinearModel(nn.Module):
             for moe in self._column_gather_blocks:
                 moe.column_gather_name = ""
             self._column_gather = None
+        from atom.model_ops.kimi_k3 import shared_weight_gather
+
+        shared_weight_gather.close_all()
 
     def _init_resident_rows(self, atom_config: Config) -> None:
         """Under ATOM_KIMI_K3_ROW_SHARD_RESIDUAL, link each row-tail MoE block
@@ -4191,16 +4237,20 @@ class KimiLinearModel(nn.Module):
                     and site.enabled
                     and site.num_blocks != 0
                     and site.out_quant_dtype is None,
+                    following,
                 )
             )
         linked = []
         rest_linked = True
-        for layer, site, closes, ok in reversed(links):
+        for layer, site, closes, ok, following in reversed(links):
             ok = ok and (rest_linked or not closes)
             rest_linked = rest_linked and ok
             if ok:
                 layer.block_sparse_moe.resident_rows = True
                 site.resident_from = layer.block_sparse_moe.prefix
+                layer.block_sparse_moe.next_moe_prefix = getattr(
+                    getattr(following, "block_sparse_moe", None), "prefix", ""
+                )
                 linked.append(layer.layer_idx)
         linked.reverse()
         if linked:
