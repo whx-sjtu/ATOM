@@ -3051,6 +3051,8 @@ def test_sdma_front_gathers_beside_the_shared_experts(
             # then the front rows' wait
             assert len(waits) == 2 and waits[0] < gemms[0] < waits[1]
             assert len(gemms) == 1 and log[gemms[0]] == ("gemm", chunk)
+            # the layer's weights were posted ahead of its rows
+            assert "sdma_post" not in names[post + 1 : expert]
 
 
 def test_sdma_wait_timeout_raises_at_a_later_check(ranks, sdma, monkeypatch):
