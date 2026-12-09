@@ -2748,13 +2748,20 @@ def sdma(monkeypatch):
     )
     gathers = {}
 
-    def get(group, gate_up, down):
+    def get(group, gate_up, down, front=None):
         rank = kimi.get_tensor_model_parallel_rank()
         if rank not in gathers:
             shape = tuple(gate_up.shape)
-            regions = shared_weight_gather.SharedWeightGather.regions(WORLD, shape)
+            regions = shared_weight_gather.SharedWeightGather.regions(
+                WORLD, shape, front
+            )
             gathers[rank] = shared_weight_gather.SharedWeightGather(
-                _FakeSdma(world, rank, regions), WORLD, rank, shape, tuple(down.shape)
+                _FakeSdma(world, rank, regions),
+                WORLD,
+                rank,
+                shape,
+                tuple(down.shape),
+                front,
             )
         return gathers[rank]
 
@@ -2902,6 +2909,148 @@ def test_sdma_prefetches_the_next_layer_after_its_residual_gather(
         assert routed_rs[1] < posts[2]
         assert log[posts[2] - 1] == ("custom_all_gather", chunk)
         assert posts[3] < attention[1] < waits[1]
+
+
+def test_shared_rows_sdma_front_is_off_unless_1(monkeypatch):
+    monkeypatch.delenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT", raising=False)
+    assert kimi.envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT is False
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT", "1")
+    assert kimi.envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT is True
+
+
+def test_sdma_front_gather_is_the_all_gather(ranks, sdma, monkeypatch):
+    """`wait_front` reads every rank's slot rank-ordered; `finish` waits for
+    the weights alone, not for front rows posted after them; a slot past the
+    region's room is None; only the first `wait_front` of a gather with a
+    `check_group` checks it against the all-gather."""
+    checks = []
+    monkeypatch.setattr(
+        shared_weight_gather,
+        "_check_same",
+        lambda group, same, what: checks.append((same, what)),
+    )
+    gen = torch.Generator().manual_seed(12)
+    width, most = 5, 3
+    fronts = torch.randn(2, WORLD, most, width, generator=gen).bfloat16()
+    gate_up = torch.zeros(2 * HIDDEN // WORLD, HIDDEN, dtype=torch.bfloat16)
+    down = torch.zeros(HIDDEN, HIDDEN // WORLD, dtype=torch.bfloat16)
+    group = SimpleNamespace(
+        device_communicator=SimpleNamespace(
+            all_gather=lambda x, dim: fronts[0, :, : x.shape[0]].reshape(-1, width)
+        )
+    )
+
+    def on_rank(rank):
+        _events.log = []
+        gather = shared_weight_gather.get(None, gate_up, down, (most, width))
+        gather.check_group = group
+        assert gather.front_slot(most + 1, width) is None
+        wholes = []
+        for i, count in ((0, most), (1, most - 1)):
+            gather.start(i, gate_up, down)
+            gather.front_slot(count, width).copy_(fronts[i, rank, :count])
+            sent = gather.post_front(count, width)
+            gather.finish(i, gate_up, down)
+            wholes.append(gather.wait_front(sent, count, width).clone())
+            # the collective a caller places between two layers
+            sequence_parallel.get_tp_group().all_gather(torch.zeros(1))
+        return wholes, _events.log
+
+    n_gate_up, n_down = 2 * HIDDEN // WORLD * HIDDEN, HIDDEN // WORLD * HIDDEN
+    for (first, second), log in ranks(on_rank):
+        assert torch.equal(first, fronts[0].reshape(-1, width))
+        assert torch.equal(second, fronts[1, :, : most - 1].reshape(-1, width))
+        assert log == [
+            ("sdma_post", n_gate_up),
+            ("sdma_post", n_down),
+            ("sdma_post", most * width),
+            ("sdma_wait", 2),
+            ("sdma_wait", 3),
+            ("sdma_post", n_gate_up),
+            ("sdma_post", n_down),
+            ("sdma_post", (most - 1) * width),
+            ("sdma_wait", 5),
+            ("sdma_wait", 6),
+        ]
+    assert checks == [(True, "router/latent rows")] * WORLD
+
+
+def _no_targets(log):
+    return [(name, None if name == "sdma_wait" else n) for name, n in log]
+
+
+@pytest.mark.parametrize("tokens", [13, 1027])
+def test_sdma_front_gathers_beside_the_shared_experts(
+    resident, sdma, monkeypatch, tokens
+):
+    """With ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT the router/latent rows reach
+    every rank by SDMA, not the AITER gather: the front GEMM writes them into
+    the slot, their puts follow it, the shared GEMMs run before their wait and
+    the routed experts after it. Bit for bit the outputs of the AITER gather,
+    which a step with more rows than the region holds takes, as does the
+    switch off."""
+    for name, value in (
+        ("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4"),
+        ("ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1"),
+        ("ATOM_KIMI_K3_SHARED_ROWS", "1"),
+        ("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", str(tokens)),
+    ):
+        monkeypatch.setenv(name, value)
+    model = resident.build(BLOCK)
+    for i in range(2):
+        blocks = [layers[i].block_sparse_moe for layers in model]
+        _merge_front(monkeypatch, blocks)
+        _real_shared(blocks)
+
+    def gemm(x, weight, otype, out=None):
+        y = x @ weight.t()
+        return y if out is None else out.copy_(y)
+
+    monkeypatch.setattr(kimi, "tgemm", SimpleNamespace(mm=_logs("gemm", gemm)))
+    resident.link(model)
+    for first, second, _ in model:
+        first.block_sparse_moe.next_moe_prefix = second.block_sparse_moe.prefix
+    inputs = _inputs(tokens)
+    chunk, width = -(-tokens // WORLD), EXPERTS + LATENT
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT", "1")
+    kimi.get_current_atom_config().max_num_batched_tokens = tokens
+    sdmaed = resident.forward(model, inputs)
+    for gather in sdma.values():
+        gather.front_cap = chunk * width - 1
+    too_many = resident.forward(model, inputs)
+    monkeypatch.setenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT", "0")
+    aitered = resident.forward(model, inputs)
+
+    def flat(out):
+        hidden, aggregate, aux, (residual, _, _, bank) = out
+        return [hidden, aggregate, aux, residual, bank]
+
+    for (want, want_log), (other, other_log), (got, log) in zip(
+        aitered, too_many, sdmaed
+    ):
+        for a, b, c in zip(flat(want), flat(other), flat(got)):
+            # rows a resident tail never writes stay NaN in all three
+            for x in (b, c):
+                torch.testing.assert_close(x, a, rtol=0, atol=0, equal_nan=True)
+        # (the wait targets count on across the runs of one gather)
+        assert _no_targets(other_log) == _no_targets(want_log)
+        # per layer one router/latent gather less; the residual gathers stay
+        assert log.count(("custom_all_gather", chunk)) + 2 == want_log.count(
+            ("custom_all_gather", chunk)
+        )
+        names = [name for name, _ in log]
+        posts = [i for i, e in enumerate(log) if e == ("sdma_post", chunk * width)]
+        experts = [i for i, name in enumerate(names) if name == "experts"]
+        assert len(posts) == 2 and len(experts) == 2
+        for post, expert in zip(posts, experts):
+            assert log[post - 1] == ("gemm", chunk)  # the front GEMM
+            waits = [i for i in range(post, expert) if names[i] == "sdma_wait"]
+            gemms = [i for i in range(post, expert) if names[i] == "gemm"]
+            # the weights' wait, the shared gate_up GEMM (down: torch.mm),
+            # then the front rows' wait
+            assert len(waits) == 2 and waits[0] < gemms[0] < waits[1]
+            assert len(gemms) == 1 and log[gemms[0]] == ("gemm", chunk)
 
 
 def test_sdma_wait_timeout_raises_at_a_later_check(ranks, sdma, monkeypatch):
