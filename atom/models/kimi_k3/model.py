@@ -1263,6 +1263,10 @@ class KimiSparseMoeBlock(nn.Module):
         slot = gather.front_slot(count, width)
         if slot is None:
             return None
+        # this layer's weights ahead of its rows in the queues (a no-op when
+        # the previous layer prefetched them): their wait leaves the rows'
+        shared = self.shared_experts
+        gather.start(self, shared.gate_up_proj.weight, shared.down_proj.weight)
         merged = self.front_proj.merged_weight
         tgemm.mm(hidden_rows, merged[-width:], otype=dtypes.bf16, out=slot)
         sent = gather.post_front(count, width)
