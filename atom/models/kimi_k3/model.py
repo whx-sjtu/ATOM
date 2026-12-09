@@ -1264,7 +1264,8 @@ class KimiSparseMoeBlock(nn.Module):
         if slot is None:
             return None
         # this layer's weights ahead of its rows in the queues (a no-op when
-        # the previous layer prefetched them): their wait leaves the rows'
+        # the previous layer prefetched them): their wait does not wait for
+        # the rows, which keep moving during the shared GEMMs
         shared = self.shared_experts
         gather.start(self, shared.gate_up_proj.weight, shared.down_proj.weight)
         merged = self.front_proj.merged_weight
@@ -4301,9 +4302,11 @@ class KimiLinearModel(nn.Module):
             if ok:
                 layer.block_sparse_moe.resident_rows = True
                 site.resident_from = layer.block_sparse_moe.prefix
-                layer.block_sparse_moe.next_moe_prefix = getattr(
-                    getattr(following, "block_sparse_moe", None), "prefix", ""
-                )
+                # linked only under the switch: off, the residual mix runs as before
+                if envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA:
+                    layer.block_sparse_moe.next_moe_prefix = getattr(
+                        getattr(following, "block_sparse_moe", None), "prefix", ""
+                    )
                 linked.append(layer.layer_idx)
         linked.reverse()
         if linked:
