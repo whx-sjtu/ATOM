@@ -102,7 +102,7 @@ def test_compile_sends_group0_first(rows, tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
-    on = {**dict.fromkeys(k2.FRONT, True), "group0_first": False}
+    on = dict.fromkeys(("early_ahead", "latq_batch", "early_yield"), True)
     base = {"batch_polls": True, "route_parts": True, "ln_sq": True}
     seen = {}
     for gf in (False, True):

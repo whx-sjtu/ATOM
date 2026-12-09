@@ -921,6 +921,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # x is waited for.
     "ATOM_MONO_K2_GROUP0_FIRST": lambda: os.getenv("ATOM_MONO_K2_GROUP0_FIRST", "0")
     == "1",
+    # Kimi K2 front, the same sums, off until its A/B: past 15 rows the first
+    # ug task's w13 issued under the latent's gather.
+    "ATOM_MONO_K2_UG_EARLY": lambda: os.getenv("ATOM_MONO_K2_UG_EARLY", "0") == "1",
+    # Kimi K2 front, the same sums, off until its A/B: past one token group the
+    # shared gate/up's x staged two units ahead, not one.
+    "ATOM_MONO_K2_SGU_AHEAD": lambda: os.getenv("ATOM_MONO_K2_SGU_AHEAD", "0") == "1",
+    # Kimi K2 front, the same picks and weights, off until its A/B: up to 15
+    # rows the route's select on every wave (route_parts builds).
+    "ATOM_MONO_K2_ROUTE_FAST": lambda: os.getenv("ATOM_MONO_K2_ROUTE_FAST", "0") == "1",
+    # Kimi K2 front A/B within one run (debug): the K2 front switches named
+    # (K2Build fields, comma-separated, e.g. "ug_early,route_fast") on at odd
+    # layer ids only; their builds carry their own kernel symbols.
+    "ATOM_MONO_K2_FRONT_ODD": lambda: os.getenv("ATOM_MONO_K2_FRONT_ODD", ""),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
