@@ -1758,6 +1758,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_SHARED_ROWS_SDMA": lambda: (
         os.getenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA", "0") == "1"
     ),
+    # With ..._SHARED_ROWS_SDMA, those steps also gather the router/latent
+    # rows (the routed experts' input) on SDMA instead of the AITER
+    # all-gather: posted after the merged front GEMM, waited for after the
+    # shared experts, whose GEMMs run while the copy engines move them. Exact
+    # copies. Adds a [max-num-batched-tokens, experts + latent] BF16 region
+    # to the arena (147 MB at 16384 tokens). Off by default.
+    "ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT": lambda: (
+        os.getenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT", "0") == "1"
+    ),
     # The side reduce on a second pynccl communicator of its own instead of
     # the TP group's. Its RCCL buffers come out of the KV budget. Off by default.
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_OWN_COMM": lambda: (

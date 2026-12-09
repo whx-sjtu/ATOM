@@ -1109,14 +1109,22 @@ class KimiSparseMoeBlock(nn.Module):
         latent rows gathered, the routed experts on every row, both partials
         reduce-scattered. Without `hidden_states` (`takes_shared_rows`) the
         shared experts run on `hidden_rows` alone, before the routed experts,
-        and only the routed partial is reduce-scattered."""
-        router_logits, routed_input = self._row_sharded_front(
-            hidden_states, rows, hidden_rows
-        )
+        and only the routed partial is reduce-scattered; with
+        ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT their GEMMs run while SDMA
+        gathers the router/latent rows."""
+        front = None
+        if hidden_states is None:
+            front = self._front_on_sdma(hidden_rows, rows)
+        if front is None:
+            router_logits, routed_input = self._row_sharded_front(
+                hidden_states, rows, hidden_rows
+            )
         shared_rows = own_shared = None
         if hidden_states is None:
             _log_row_tail_shared_rows(envs.ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS)
             own_shared = self._shared_on_rows(hidden_rows, rows)
+            if front is not None:
+                router_logits, routed_input = front()
         elif rows.side_rs:
             _log_row_tail_side_rs()
             shared_rows = rows.scatter_side(
@@ -1225,9 +1233,47 @@ class KimiSparseMoeBlock(nn.Module):
         from atom.model_ops.kimi_k3 import shared_weight_gather
 
         shared = self.shared_experts
+        front = None
+        if envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT:
+            most = get_current_atom_config().max_num_batched_tokens
+            front = (-(-most // self.tp_size), self._front_width())
         return shared_weight_gather.get(
-            group, shared.gate_up_proj.weight, shared.down_proj.weight
+            group, shared.gate_up_proj.weight, shared.down_proj.weight, front
         )
+
+    def _front_width(self) -> int:
+        return self.num_experts + self.moe_hidden_size
+
+    def _front_on_sdma(self, hidden_rows: torch.Tensor, rows):
+        """ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT, on a `takes_shared_rows` step:
+        the merged front GEMM writes this rank's router/latent rows into its
+        SDMA slot and posts them to every peer, so the copy engines gather
+        them while the shared experts run. Returns the callable that waits
+        and returns (router logits, latent input) as `_row_sharded_front`
+        does (exact copies), or None to take `_row_sharded_front`. The
+        answer reads only env, the row count and the arena's size, so every
+        rank takes the same path."""
+        if not (
+            envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA
+            and envs.ATOM_KIMI_K3_SHARED_ROWS_SDMA_FRONT
+        ):
+            return None
+        gather = self._shared_weight_gather(rows.group)
+        width, count = self._front_width(), hidden_rows.shape[0]
+        slot = gather.front_slot(count, width)
+        if slot is None:
+            return None
+        merged = self.front_proj.merged_weight
+        tgemm.mm(hidden_rows, merged[-width:], otype=dtypes.bf16, out=slot)
+        sent = gather.post_front(count, width)
+
+        def gathered() -> tuple[torch.Tensor, torch.Tensor]:
+            whole = gather.wait_front(sent, count, width)
+            if rows.pad:
+                whole = whole[: rows.num_tokens]
+            return whole.split([self.num_experts, self.moe_hidden_size], dim=-1)
+
+        return gathered
 
     def prefetch_shared_weights(self, num_tokens: int) -> None:
         """Post this block's shared weights to the SDMA gather when this step
