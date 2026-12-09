@@ -7,7 +7,7 @@ import sys
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -2716,6 +2716,13 @@ class _FakeSdma:
     def view(self, name, shape):
         return self.arena[name].view(shape)
 
+    def side(self):
+        _events.log.append(("sdma_side", 0))
+        return nullcontext()
+
+    def join(self):
+        _events.log.append(("sdma_join", 0))
+
     def post(self, name, slot_bytes):
         n = slot_bytes // 2
         own = slice(self.rank * n, (self.rank + 1) * n)
@@ -2807,15 +2814,16 @@ def test_sdma_gather_is_the_all_gather(ranks, sdma):
         for (gate_up, down_t), i in ((whole, 0), (later, 1)):
             assert torch.equal(gate_up, gate_ups[i].reshape(-1, HIDDEN))
             assert torch.equal(down_t, torch.cat(list(downs[i]), 1).t())
+        side = [("sdma_side", 0), ("sdma_post", n_gate_up), ("sdma_post", n_down)]
+        wait = [("sdma_join", 0), ("sdma_wait", 2)]
         assert log == [
-            ("sdma_post", n_gate_up),
-            ("sdma_post", n_down),
-            ("sdma_wait", 2),
-            ("sdma_post", n_gate_up),
-            ("sdma_post", n_down),
+            *side,
+            *wait,
+            *side,
+            ("sdma_join", 0),
             ("sdma_wait", 4),
-            ("sdma_post", n_gate_up),
-            ("sdma_post", n_down),
+            *side,
+            ("sdma_join", 0),
             ("sdma_wait", 6),
         ]
 
@@ -2890,7 +2898,7 @@ def test_sdma_prefetches_the_next_layer_after_its_residual_gather(
         waits = [i for i, name in enumerate(names) if name == "sdma_wait"]
         assert len(posts) == 4 and len(waits) == 2
         # first layer: posted at its own wait, after its router/latent gather
-        assert posts[1] + 1 == waits[0]
+        assert names[posts[1] + 1 : waits[0]] == ["sdma_join"]
         routed_rs = [
             i
             for i, e in enumerate(log)
@@ -2900,7 +2908,10 @@ def test_sdma_prefetches_the_next_layer_after_its_residual_gather(
         # second layer: after the first's routed RS and the residual gather
         # following it, before the second's attention, long before its wait
         assert routed_rs[1] < posts[2]
-        assert log[posts[2] - 1] == ("custom_all_gather", chunk)
+        assert log[posts[2] - 2 : posts[2]] == [
+            ("custom_all_gather", chunk),
+            ("sdma_side", 0),
+        ]
         assert posts[3] < attention[1] < waits[1]
 
 

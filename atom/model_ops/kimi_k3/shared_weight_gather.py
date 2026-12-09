@@ -13,8 +13,9 @@ so ``gate_up.view(-1, H)`` is ``all_gather(gate_up, 0)`` and
 ``down_t.view(-1, H)`` is ``all_gather(down_proj, -1).t()``: exact copies.
 
 `start` copies this rank's shards into its own slots and posts SDMA puts of
-them to the same slots of every peer (the copy engines move them, no CU);
-`finish` waits on the device for every peer's puts. One layer is in flight at
+them to the same slots of every peer (the copy engines move them, no CU), on
+a stream of its own after the work queued so far; `finish` joins that stream
+and waits on the device for every peer's puts. One layer is in flight at
 a time (one bank). Reuse is safe when a rank starts the next layer only after a
 collective that every rank enters after its last `finish` and its last read of
 the slots (the caller starts layer L + 1 after layer L's routed
@@ -50,6 +51,15 @@ class _SdmaTransport:
         self.sd.commit()
         self.err = torch.zeros(1, dtype=torch.int32, device=self.sd.device)
         self.peers = [int(b) for b in self.sd.arena.base_ptrs] + [0] * (8 - self.tp)
+        self.stream = torch.cuda.Stream(device=self.sd.device)
+
+    def side(self):
+        """Context: the gather's stream, after the current stream's queued work."""
+        self.stream.wait_stream(torch.cuda.current_stream())
+        return torch.cuda.stream(self.stream)
+
+    def join(self) -> None:
+        torch.cuda.current_stream().wait_stream(self.stream)
 
     def view(self, name, shape):
         return self.sd.view(name, shape, torch.bfloat16)
@@ -100,7 +110,8 @@ class _SdmaTransport:
 
 class SharedWeightGather:
     """See the module docstring. `transport` owns the arena (`view`), the
-    puts (`post`), the wait (`wait`), the sticky timeout bit (`err`)."""
+    puts (`post`) and their stream (`side`, `join`), the wait (`wait`) and the
+    sticky timeout bit (`err`)."""
 
     def __init__(self, transport, tp: int, rank: int, gate_up_shape, down_shape):
         rows, hidden = gate_up_shape
@@ -134,11 +145,15 @@ class SharedWeightGather:
         assert gate_up.shape == self.gate_up.shape[1:], gate_up.shape
         if self.pending is not None:
             _log_drained()
+            self.transport.join()
             self.transport.wait(self.sent)
-        self.gate_up[self.rank].copy_(gate_up)
-        self.down_t[self.rank].copy_(down.t())
-        for name, nbytes in self.slot_bytes.items():
-            self.sent += self.transport.post(name, nbytes)
+        # Off the current stream: the copies and the puts kernel overlap the
+        # attention; the slot is next read after `finish` joins.
+        with self.transport.side():
+            self.gate_up[self.rank].copy_(gate_up)
+            self.down_t[self.rank].copy_(down.t())
+            for name, nbytes in self.slot_bytes.items():
+                self.sent += self.transport.post(name, nbytes)
         self.pending = owner
 
     def finish(self, owner, gate_up: torch.Tensor, down: torch.Tensor):
@@ -146,6 +161,7 @@ class SharedWeightGather:
         rank-ordered; started here unless `start` already posted it."""
         self.start(owner, gate_up, down)
         self.pending = None
+        self.transport.join()
         self.transport.wait(self.sent)
         self.finishes += 1
         if self.finishes % CHECK_EVERY == 1:
