@@ -26,13 +26,18 @@ from aiter.dist.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
+    get_world_group,
     graph_capture,
 )
 from torch.profiler import record_function
 
 from atom import structured_output
 from atom.config import Config, set_current_atom_config
-from atom.distributed.group_agreement import agree_kv_budget, group_min
+from atom.distributed.group_agreement import (
+    agree_kv_budget,
+    group_min,
+    kv_ready_barrier,
+)
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
     cut_pcp_prefill_ubatches,
@@ -2446,7 +2451,7 @@ class ModelRunner:
             torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         ):
-            torch.distributed.barrier()
+            kv_ready_barrier(get_world_group().cpu_group)
         return True
 
     def _local_tbo_eligibility(
