@@ -6,8 +6,8 @@ gather), ``sgu_ahead`` (past one token group the shared gate/up's x two units
 ahead), ``route_fast`` (up to 15 rows the route's select on every wave, the
 same floor, candidates and ranks), ``early_dma`` (past one token group the
 early GEMVs' x staged by LDS DMA, the same LDS rows); and
-ATOM_MONO_K2_FRONT_ODD, which turns named front switches on at odd layers
-only (an A/B inside one run)."""
+ATOM_MONO_K2_FRONT_AB, which turns named front switches on at every other
+block of 4 layers (an A/B inside one run)."""
 
 import random
 from types import SimpleNamespace
@@ -104,33 +104,43 @@ def _runner(front, odd=()):
     obj = object.__new__(runner.K3MonoDecodeRunner)
     obj.skip_padding = obj.debug = obj.down_peek = obj.ug_place = False
     obj.front = front
-    obj.front_odd = dict.fromkeys(odd, True)
+    obj.front_ab = dict.fromkeys(odd, True)
     seam = SimpleNamespace(eps=1e-5, out_eps=1e-5)
     moe_plan = SimpleNamespace(blocks=3, write_idx=-1, seam=seam, ln_eps=1e-5)
-    obj.plans = [SimpleNamespace(layer_id=l, moe=moe_plan) for l in (6, 7)]
+    obj.plans = [SimpleNamespace(layer_id=l, moe=moe_plan) for l in (3, 7)]
     return obj
 
 
 @pytest.mark.parametrize("rows", [6, 8, 12, 24, 42])
-def test_front_odd_turns_switches_on_at_odd_layers_only(rows):
+def test_front_ab_turns_switches_on_at_its_blocks_only(rows):
     base = {"group0_first": True, "early_ahead": True}
     plain = _runner(base)._k2_keys(rows, 6)
     keys = _runner(base, ("ug_early", "route_fast"))._k2_keys(rows, 6)
-    assert keys[6] == plain[6] == plain[7]
+    assert keys[3] == plain[3] == plain[7]
     want = {**base, "ug_early": True, "route_fast": True}
     assert keys[7] == _runner(want)._k2_keys(rows, 6)[7]
-    assert keys[7] != keys[6]
+    assert keys[7] != keys[3]
 
 
-def test_front_odd_names_front_switches(monkeypatch):
+def test_front_ab_blocks():
+    """Blocks of 4 alternate, starting off: an on layer has off layers of its
+    position in the (KDA, KDA, KDA, DSA) block 4 before and 4 after."""
+    on = [runner.front_ab_on(l) for l in range(92)]
+    assert on[:12] == [False] * 4 + [True] * 4 + [False] * 4
+    for l in range(4, 88):
+        if on[l]:
+            assert not on[l - 4] and not on[l + 4]
+
+
+def test_front_ab_names_front_switches(monkeypatch):
     monkeypatch.setattr(runner, "group_agree", lambda v, group: v)
-    monkeypatch.setenv("ATOM_MONO_K2_FRONT_ODD", "")
-    assert runner._agree_front_odd(None) == {}
-    monkeypatch.setenv("ATOM_MONO_K2_FRONT_ODD", "ug_early,route_fast")
-    assert runner._agree_front_odd(None) == {"ug_early": True, "route_fast": True}
-    monkeypatch.setenv("ATOM_MONO_K2_FRONT_ODD", "ug_early,down_peek")
+    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "")
+    assert runner._agree_front_ab(None) == {}
+    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "ug_early,route_fast")
+    assert runner._agree_front_ab(None) == {"ug_early": True, "route_fast": True}
+    monkeypatch.setenv("ATOM_MONO_K2_FRONT_AB", "ug_early,down_peek")
     with pytest.raises(RuntimeError, match="down_peek"):
-        runner._agree_front_odd(None)
+        runner._agree_front_ab(None)
 
 
 def test_route_fast_needs_route_parts():

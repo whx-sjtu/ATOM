@@ -235,21 +235,31 @@ def _agree_env(name: str, group) -> bool:
     return enabled
 
 
-def _agree_front_odd(group) -> dict:
-    """``ATOM_MONO_K2_FRONT_ODD`` (an A/B within one run): the K2 front
-    switches it names (``K2_FRONT_ENVS`` fields), on at odd layer ids only,
+# ATOM_MONO_K2_FRONT_AB's layers: blocks of 4 (KDA, KDA, KDA, DSA) alternating,
+# so an on layer has off layers of its kind 4 before and 4 after (``front_ab_on``)
+AB_BLOCK = 4
+
+
+def front_ab_on(layer_id: int) -> bool:
+    """Whether ATOM_MONO_K2_FRONT_AB's switches are on at ``layer_id``."""
+    return (layer_id // AB_BLOCK) % 2 == 1
+
+
+def _agree_front_ab(group) -> dict:
+    """``ATOM_MONO_K2_FRONT_AB`` (an A/B within one run): the K2 front
+    switches it names (``K2_FRONT_ENVS`` fields), on at ``front_ab_on`` layers,
     the same on every TP rank -> field -> True."""
-    names = {n for n in envs.ATOM_MONO_K2_FRONT_ODD.split(",") if n}
+    names = {n for n in envs.ATOM_MONO_K2_FRONT_AB.split(",") if n}
     if names - set(k2.FRONT):
         raise RuntimeError(
-            f"ATOM_MONO_K2_FRONT_ODD: no front switch {names - set(k2.FRONT)}"
+            f"ATOM_MONO_K2_FRONT_AB: no front switch {names - set(k2.FRONT)}"
         )
     out = {}
     for name in k2.FRONT:
         if group_agree(name in names, group):
             out[name] = True
         elif not group_agree(name not in names, group):
-            raise RuntimeError("ATOM_MONO_K2_FRONT_ODD differs across TP ranks")
+            raise RuntimeError("ATOM_MONO_K2_FRONT_AB differs across TP ranks")
     return out
 
 
@@ -294,7 +304,9 @@ class K3MonoDecodeRunner:
     k1_wi_rt = False  # ``KdaPreBuild.wi_rt`` on every K1 build
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
-    front_odd = MappingProxyType({})  # ... on at odd layers (ATOM_MONO_K2_FRONT_ODD)
+    front_ab = MappingProxyType(
+        {}
+    )  # ... on at ``front_ab_on`` layers (ATOM_MONO_K2_FRONT_AB)
     timelines = MappingProxyType(
         {}
     )  # "k1" / "k2" -> LayerTimeline (ATOM_MONO_TIMELINE)
@@ -317,7 +329,7 @@ class K3MonoDecodeRunner:
         self.front = {
             name: _agree_env(env, group) for env, name in K2_FRONT_ENVS.items()
         }
-        self.front_odd = _agree_front_odd(group)
+        self.front_ab = _agree_front_ab(group)
         bind_agreed(lambda: self._bind(model, drafter, metadata_builder), group)
         peer_bytes = k2.peer_bytes(self.max_rows, self.k2_peer_extra)
         if self.ix is not None:
@@ -615,7 +627,11 @@ class K3MonoDecodeRunner:
                 **k2.handoffs_at(rows, self.handoffs),
                 **k2.front_at(
                     rows,
-                    {**self.front, **self.front_odd} if p.layer_id % 2 else self.front,
+                    (
+                        {**self.front, **self.front_ab}
+                        if front_ab_on(p.layer_id)
+                        else self.front
+                    ),
                 ),
             )
             for p in self.plans
