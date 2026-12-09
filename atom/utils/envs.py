@@ -1739,6 +1739,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS": lambda: int(
         os.getenv("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", "4097")
     ),
+    # Eager row-sharded steps of at least ..._SHARED_ROWS_MIN_TOKENS rows run
+    # the shared experts on this rank's rows from their BF16 weights, which
+    # each MoE layer all-gathers on the main stream (gate_up along rows,
+    # down_proj along columns; 264 MB a layer at TP8), instead of on every
+    # row: no gather of the MoE input, no shared reduce-scatter (side or
+    # grouped). Needs the merged MoE front under
+    # ATOM_KIMI_K3_MOE_LATENT_ROW_SHARD, the custom collectives
+    # (..._ROW_SHARD_CUSTOM_COMM), a plain BF16 down_proj and no
+    # ..._MEGA_MOE_PREFILL. Not bit-identical: down_proj sums the whole
+    # intermediate in one GEMM instead of a BF16 sum of TP partials. Off by
+    # default.
+    "ATOM_KIMI_K3_SHARED_ROWS": lambda: (
+        os.getenv("ATOM_KIMI_K3_SHARED_ROWS", "0") == "1"
+    ),
+    "ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_K3_SHARED_ROWS_MIN_TOKENS", "12288")
+    ),
+    # On those steps the weights are gathered on SDMA copy engines (MORI, as
+    # MegaMoE's; no CU, no collective kernel) instead of the AITER all-gather:
+    # each layer's are posted after the residual gather that opens it, so they
+    # move during the attention, and waited for before the shared GEMMs. One
+    # 264 MB arena (TP8), built on the first such step. Off by default.
+    "ATOM_KIMI_K3_SHARED_ROWS_SDMA": lambda: (
+        os.getenv("ATOM_KIMI_K3_SHARED_ROWS_SDMA", "0") == "1"
+    ),
     # The side reduce on a second pynccl communicator of its own instead of
     # the TP group's. Its RCCL buffers come out of the KV budget. Off by default.
     "ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_OWN_COMM": lambda: (
