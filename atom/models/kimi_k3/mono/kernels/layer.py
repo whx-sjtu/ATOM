@@ -81,8 +81,10 @@ E0_PAST = 3 * NA
 # timeline points: 0 start, 1 o_proj done / AR reduced, 2 early done / slice,
 # 3 ug, 4 down/sdown, 5 lnorm, 6 up, 7 reduce, 8 gate, 9 mix (x published),
 # 10 route, 11 route table, 12 latent quant, 13 route starts
-TL_POINTS = 18  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down done,
-# 17 the latent's first block polled
+TL_POINTS = 21  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down done,
+# 17 the latent's first block polled; the early GEMVs: 18 x polled (the first
+# XRDY), 19 group 0 multiplied (every unit but ``group0_first``'s), 20
+# ``group0_first``'s other groups' x polled
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
 assert E0_PAST + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0_PAST - O0

@@ -639,6 +639,7 @@ def early_compute(c, kind, i, q, ops):
             if tid < R_TASKS + L_TASKS:
                 c["poll"]([(c["estg"], tid, 1)])
         gpu.barrier()
+        stamp(c["tl_on"], c["tls"], tid, 18)
     if const_expr(groups(s) > 1):
         # ``early_ahead``: the router's and latent's (their weights 28 VGPRs;
         # the sgu's 112 leave no room for three units: it spilled; two, the
@@ -654,6 +655,7 @@ def early_compute(c, kind, i, q, ops):
             if (tid >= nx) & (tid < c["xflags"]):
                 c["poll"]([(c["xrdy"], tid, 1)])
             gpu.barrier()
+            stamp(c["tl_on"], c["tls"], tid, 20)
             early_units(c, q, klen, flat, ahead, tuple(range(1, groups(s))), out)
             return
         acc = early_units(c, q, klen, flat, ahead)
@@ -696,6 +698,9 @@ def first_xflags(c, kind):
 def early_group_out(c, kind, i, q, g, acc, staged):
     """Token group g's accumulator ``acc`` -> ``early_out``; ``staged``: this
     task's x all multiplied (``early_staged``)."""
+    if const_expr(g == 0):
+        # group 0 multiplied: its units (``group0_first``) or every unit
+        stamp(c["tl_on"], c["tls"], c["tid"], 19)
     fx.ptr_store(acc, c["red"] + (c["wave"] * 64 + c["lane"]) * 4)
     gpu.barrier()
     if const_expr(staged):
