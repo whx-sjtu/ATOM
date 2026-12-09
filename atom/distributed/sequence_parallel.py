@@ -33,6 +33,10 @@ def _pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
     return out
 
 
+# The custom kernels' input pool as a tensor, by its address (`SequenceParallel._pool`).
+_POOL_VIEWS: dict[int, torch.Tensor] = {}
+
+
 class _SideStream:
     """A priority -1 stream whose work starts after what the current stream
     has queued so far."""
@@ -127,7 +131,9 @@ class SequenceParallel:
     above ``pynccl_rs_bytes`` (0: none) go straight to pynccl, and
     ``group_rs`` lets `scatter_pair` issue two reduce-scatters as one NCCL
     group. ``side_rs`` (eager only) lets `scatter_side` reduce on a side
-    stream.
+    stream. ``staged_io`` (eager only) lets a producer write into the custom
+    kernels' input pool (`staged`, `staged_rows`), which `gather` and
+    `scatter` then read in place.
     """
 
     def __init__(
@@ -139,6 +145,7 @@ class SequenceParallel:
         pynccl_rs_bytes: int = 0,
         group_rs: bool = False,
         side_rs: bool = False,
+        staged_io: bool = False,
     ) -> None:
         self.num_tokens = num_tokens
         self.tp_size = tp_size
@@ -150,6 +157,7 @@ class SequenceParallel:
         self.pynccl_rs_bytes = pynccl_rs_bytes if custom else 0
         self.group_rs = group_rs and custom
         self.side_rs = side_rs and custom
+        self.staged_io = staged_io and custom
 
     def shard(self, x: torch.Tensor) -> torch.Tensor:
         """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
@@ -164,6 +172,10 @@ class SequenceParallel:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows."""
+        ca = self._staged_comm(x)
+        if ca is not None and ca.should_custom_ag(x):
+            out = ca.all_gather_reg(x, dim=0)
+            return out[: self.num_tokens] if self.pad else out
         if self.custom:
             out = self.group.device_communicator.all_gather(x.contiguous(), 0)
         else:
@@ -210,7 +222,81 @@ class SequenceParallel:
     def _scatter_padded(self, x: torch.Tensor) -> torch.Tensor:
         if self.pynccl_rs_bytes and self._on_pynccl(x):
             return self._pynccl_scatter(x)[0]
+        ca = self._staged_comm(x)
+        if ca is not None and self._custom_rs_takes(ca, x):
+            out = x.new_empty((x.shape[0] // self.tp_size, *x.shape[1:]))
+            ca.reduce_scatter(x, out, 0, registered=True)
+            return out
         return self.group.reduce_scatter_tensor(x, use_custom=self.custom, dim=0)
+
+    def _pool(self):
+        """``(communicator, input pool as a uint8 tensor)`` of the TP group's
+        AITER custom kernels where `staged` may use them, else None."""
+        if not self.staged_io or torch.cuda.is_current_stream_capturing():
+            return None
+        ca = self.group.device_communicator.ca_comm
+        if ca is None or ca.disabled or not ca.has_old_arch_fused_kernels:
+            return None
+        pool = ca._pool["input"]
+        view = _POOL_VIEWS.get(pool.data_ptr)
+        if view is None:
+            from atom.mono.runtime.uncached import DeviceBytes
+
+            device = torch.device("cuda", torch.cuda.current_device())
+            view = torch.as_tensor(
+                DeviceBytes(pool.data_ptr, pool.max_size), device=device
+            )
+            _POOL_VIEWS[pool.data_ptr] = view
+        return ca, view
+
+    def staged(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor | None:
+        """An uninitialized contiguous `shape` tensor at the start of the TP
+        group's custom input pool, for a producer whose output the very next
+        `gather` / `scatter` takes, with no other custom collective queued in
+        between (the pool holds one input at a time). That collective then
+        reads it in place: the same kernel without its copy into the pool.
+        None (allocate as usual) unless ``staged_io``, eager, and it fits."""
+        found = self._pool()
+        if found is None:
+            return None
+        _, view = found
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        if nbytes > view.numel():
+            return None
+        return view[:nbytes].view(dtype).view(shape)
+
+    def staged_rows(self, like: torch.Tensor) -> torch.Tensor | None:
+        """`padded_rows` in the custom input pool (`staged`): the `[T, ...]`
+        rows of a `[T + pad, *like.shape[1:]]` pool tensor whose pad rows are
+        zero, for a producer whose partials `scatter` reduces next, or None
+        where `scatter` would not take them on the custom kernel in place."""
+        if self.pad and not envs.ATOM_ROW_SHARD_PAD_IN_PLACE:
+            return None
+        buffer = self.staged((self.num_tokens + self.pad, *like.shape[1:]), like.dtype)
+        if buffer is None or not self._custom_rs_takes(
+            self._staged_comm(buffer), buffer
+        ):
+            return None
+        if not self.pad:
+            return buffer
+        buffer[self.num_tokens :].zero_()
+        rows = buffer[: self.num_tokens]
+        rows._padded_rows_of = buffer
+        return rows
+
+    def _custom_rs_takes(self, ca, x: torch.Tensor) -> bool:
+        """Whether `scatter` reduces `x` on the custom kernel, not on pynccl."""
+        return not self._on_pynccl(x) and ca.should_custom_rs(x, 0)
+
+    def _staged_comm(self, x: torch.Tensor):
+        """The custom communicator when `x` is a `staged` tensor, else None."""
+        found = self._pool()
+        if found is None:
+            return None
+        ca, view = found
+        if x.data_ptr() != view.data_ptr() or not x.is_contiguous():
+            return None
+        return ca
 
     def _on_pynccl(self, x: torch.Tensor) -> bool:
         """Whether reducing `x` belongs on pynccl: above ``pynccl_rs_bytes``,

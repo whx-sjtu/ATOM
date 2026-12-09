@@ -1789,6 +1789,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_ROW_TAIL_ZEROS_BESIDE_GATHER": lambda: (
         os.getenv("ATOM_KIMI_K3_ROW_TAIL_ZEROS_BESIDE_GATHER", "0") == "1"
     ),
+    # On an eager row-sharded Kimi step, the routed experts (when the routed
+    # reduce-scatter takes AITER's custom kernel) and the resident residual mix
+    # write straight into the TP group's custom all-reduce input pool, and that
+    # reduce-scatter / gather reads them there instead of copying them in first
+    # (one hipMemcpyAsync less each, 2 a layer). Same kernels, same values.
+    # Off by default.
+    "ATOM_KIMI_K3_ROW_TAIL_POOL_IO": lambda: (
+        os.getenv("ATOM_KIMI_K3_ROW_TAIL_POOL_IO", "0") == "1"
+    ),
+    # A Kimi row tail adds its routed and shared rows and its prefix rows in one
+    # kernel, each sum rounded as the two BF16 adds it replaces round it.
+    # Bit-identical output. Off by default.
+    "ATOM_KIMI_K3_ROW_TAIL_ADD3": lambda: (
+        os.getenv("ATOM_KIMI_K3_ROW_TAIL_ADD3", "0") == "1"
+    ),
     # Row sharding pads a reduce-scatter input by zeroing only its pad rows, and
     # Kimi's row tail has its experts write into an already padded buffer.
     # Same values. On by default; 0 pads the whole tensor.

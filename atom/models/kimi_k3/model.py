@@ -884,6 +884,7 @@ class KimiSparseMoeBlock(nn.Module):
             side_rs=envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS
             and not graph
             and num_tokens >= envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS,
+            staged_io=envs.ATOM_KIMI_K3_ROW_TAIL_POOL_IO and not graph,
         )
         if rows.pynccl_rs_bytes:
             _log_row_tail_pynccl_rs(envs.ATOM_KIMI_K3_ROW_SHARD_PYNCCL_RS_MIB)
@@ -949,7 +950,10 @@ class KimiSparseMoeBlock(nn.Module):
         _log_row_tail_resident()
         rows = self.row_shards(tokens)
         width = prefix_sum.shape[1:]
-        mixed = prefix_sum.new_empty((rows.chunk if gather else tokens, *width))
+        # The gather is the next collective, so the mix may land in its pool.
+        mixed = rows.staged((rows.chunk, *width), prefix_sum.dtype) if gather else None
+        if mixed is None:
+            mixed = prefix_sum.new_empty((rows.chunk if gather else tokens, *width))
         prefix_out = torch.empty_like(prefix_sum)
         owned = rows.owned(prefix_sum)
         real = owned.shape[0]
@@ -1027,6 +1031,14 @@ class KimiSparseMoeBlock(nn.Module):
             from atom.model_ops.fused_moe import tp_mega_moe
 
             mega = tp_mega_moe.get(self.experts, rows, self.hidden_dim)
+        if mega is None and prefix_rows is not None and envs.ATOM_KIMI_K3_ROW_TAIL_ADD3:
+            return self._row_tail_add3(
+                self._native_row_sharded_parts(hidden_states, rows, hidden_rows),
+                rows,
+                prefix_rows,
+                before_gather,
+                resident,
+            )
         if mega is not None:
             output = self._mega_row_sharded_sum(mega, hidden_states, rows, hidden_rows)
         else:
@@ -1046,6 +1058,30 @@ class KimiSparseMoeBlock(nn.Module):
             before_gather()
         return rows.gather(output)
 
+    def _row_tail_add3(
+        self,
+        parts: tuple[torch.Tensor, torch.Tensor],
+        rows,
+        prefix_rows: torch.Tensor,
+        before_gather: Callable[[], None] | None,
+        resident: bool,
+    ) -> torch.Tensor:
+        """`row_sharded_moe`'s ``(routed + shared) + prefix`` in one kernel
+        (ATOM_KIMI_K3_ROW_TAIL_ADD3), rounded as its two adds round it."""
+        from atom.model_ops.kimi_k3.add3 import add3_
+
+        routed, shared = parts
+        if resident:
+            residual = routed.new_empty((rows.num_tokens, *routed.shape[1:]))
+            owned = rows.owned(residual)
+            real = owned.shape[0]
+            add3_(routed[:real], shared[:real], prefix_rows[:real], out=owned)
+            return residual
+        output = add3_(routed, shared, prefix_rows, out=torch.empty_like(routed))
+        if before_gather is not None:
+            before_gather()
+        return rows.gather(output)
+
     def _native_row_sharded_sum(
         self,
         hidden_states: torch.Tensor,
@@ -1055,6 +1091,18 @@ class KimiSparseMoeBlock(nn.Module):
         """This rank's rows of the routed + shared output: the router and
         latent rows gathered, the routed experts on every row, both partials
         reduce-scattered."""
+        routed, shared = self._native_row_sharded_parts(
+            hidden_states, rows, hidden_rows
+        )
+        return routed + shared
+
+    def _native_row_sharded_parts(
+        self,
+        hidden_states: torch.Tensor,
+        rows,
+        hidden_rows: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`_native_row_sharded_sum`'s routed and shared rows, unsummed."""
         router_logits, routed_input = self._row_sharded_front(
             hidden_states, rows, hidden_rows
         )
@@ -1065,24 +1113,28 @@ class KimiSparseMoeBlock(nn.Module):
                 self._row_sharded_shared(hidden_states, rows),
                 self.alt_stream if envs.ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_ON_ALT else None,
             )
-        routed_output = rows.padded_rows(routed_input)
+        # Its reduce-scatter comes next unless both go as one group.
+        grouped = rows.group_rs and not rows.side_rs
+        routed_output = None if grouped else rows.staged_rows(routed_input)
+        if routed_output is None:
+            routed_output = rows.padded_rows(routed_input)
         if routed_output is None:
             routed_output = self.experts(routed_input, router_logits)
         else:
             self.experts(routed_input, router_logits, out=routed_output)
         if shared_rows is not None:
             return (
-                self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-                + shared_rows()
+                self._apply_routed_norm_and_up_proj(rows.scatter(routed_output)),
+                shared_rows(),
             )
         if rows.group_rs:
             _log_row_tail_group_rs()
             routed_rows, shared_rows = rows.scatter_pair(
                 routed_output, self._row_sharded_shared(hidden_states, rows)
             )
-            return self._apply_routed_norm_and_up_proj(routed_rows) + shared_rows
+            return self._apply_routed_norm_and_up_proj(routed_rows), shared_rows
         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-        return routed_output + rows.scatter(
+        return routed_output, rows.scatter(
             self._row_sharded_shared(hidden_states, rows)
         )
 

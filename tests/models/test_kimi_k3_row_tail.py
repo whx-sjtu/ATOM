@@ -2433,3 +2433,206 @@ def test_mega_prefill_needs_the_merged_front(logged, monkeypatch):
     for (want, want_log), (out, log) in zip(base, logged(forward)):
         assert log == want_log
         assert all(torch.equal(a, b) for a, b in zip(out, want))
+
+
+def test_pool_io_and_add3_are_off_unless_1(monkeypatch):
+    for name in ("ATOM_KIMI_K3_ROW_TAIL_POOL_IO", "ATOM_KIMI_K3_ROW_TAIL_ADD3"):
+        monkeypatch.delenv(name, raising=False)
+        assert getattr(kimi.envs, name) is False
+        monkeypatch.setenv(name, "1")
+        assert getattr(kimi.envs, name) is True
+
+
+class _PoolComm:
+    """The custom kernels' communicator with one input pool per rank (a CPU
+    uint8 tensor, registered in `_POOL_VIEWS` as `_pool` would map it); the
+    registered gather / reduce-scatter run the group's own exchange."""
+
+    disabled = False
+    has_old_arch_fused_kernels = True
+
+    def __init__(self, group, size=1 << 16):
+        self.group = group
+        self.pools = [torch.empty(size, dtype=torch.uint8) for _ in range(WORLD)]
+        for pool in self.pools:
+            sequence_parallel._POOL_VIEWS[pool.data_ptr()] = pool
+
+    def close(self):
+        for pool in self.pools:
+            sequence_parallel._POOL_VIEWS.pop(pool.data_ptr(), None)
+
+    def _mine(self):
+        return self.pools[kimi.get_tensor_model_parallel_rank()]
+
+    @property
+    def _pool(self):
+        pool = self._mine()
+        return {
+            "input": SimpleNamespace(data_ptr=pool.data_ptr(), max_size=pool.numel())
+        }
+
+    def should_custom_rs(self, x, dim):
+        return True
+
+    def should_custom_ag(self, x):
+        return True
+
+    def all_gather_reg(self, x, dim=0):
+        assert dim == 0 and x.data_ptr() == self._mine().data_ptr()
+        _events.log.append(("all_gather_reg", x.shape[0]))
+        return self.group.device_communicator.all_gather(x.clone(), 0)
+
+    def reduce_scatter(self, x, out, dim=0, *, registered=False):
+        assert registered and dim == 0 and x.data_ptr() == self._mine().data_ptr()
+        _events.log.append(("reduce_scatter_reg", x.shape[0]))
+        out.copy_(self.group.reduce_scatter_tensor(x.clone(), use_custom=True))
+
+
+@pytest.fixture
+def pool_comm(ranks):
+    comm = _PoolComm(sequence_parallel.get_tp_group())
+    yield comm
+    comm.close()
+
+
+@pytest.mark.parametrize("tokens", [13, 16])
+def test_staged_collectives_read_the_pool_in_place(
+    pool_comm, ranks, monkeypatch, tokens
+):
+    """A staged mix gathers and staged expert rows reduce-scatter on the
+    registered path (no copy into the pool), to the bits of the copying path;
+    pad rows of staged rows are zero and pad the scatter input in place."""
+    group = sequence_parallel.get_tp_group()
+    monkeypatch.setattr(group.device_communicator, "ca_comm", pool_comm)
+    monkeypatch.setenv("ATOM_ROW_SHARD_PAD_IN_PLACE", "1")
+    gen = torch.Generator().manual_seed(tokens)
+    full = torch.randn(tokens, HIDDEN, generator=gen).bfloat16()
+    parts = torch.randn(WORLD, tokens, LATENT, generator=gen).bfloat16()
+
+    def on_rank(rank):
+        _events.log = []
+        plain = sequence_parallel.SequenceParallel(tokens, WORLD, rank, custom=True)
+        rows = sequence_parallel.SequenceParallel(
+            tokens, WORLD, rank, custom=True, staged_io=True
+        )
+        mine = plain.shard(full)
+        mixed = rows.staged(tuple(mine.shape), mine.dtype)
+        assert mixed.data_ptr() == pool_comm._mine().data_ptr()
+        mixed.copy_(mine)
+        gathered = rows.gather(mixed)
+        want_gathered = plain.gather(mine)
+        routed = rows.staged_rows(parts[rank])
+        assert routed.shape == parts[rank].shape
+        routed.copy_(parts[rank])
+        if rows.pad:
+            assert not routed._padded_rows_of[tokens:].any()
+        scattered = rows.scatter(routed)
+        want_scattered = plain.scatter(parts[rank])
+        return gathered, want_gathered, scattered, want_scattered, _events.log
+
+    for gathered, want_g, scattered, want_s, log in ranks(on_rank):
+        assert torch.equal(gathered, want_g) and torch.equal(scattered, want_s)
+        assert log == [
+            ("all_gather_reg", -(-tokens // WORLD)),
+            ("reduce_scatter_reg", -(-tokens // WORLD) * WORLD),
+        ]
+
+
+@pytest.mark.parametrize(
+    "case", ["switch-off", "not-custom", "capturing", "too-big", "pynccl"]
+)
+def test_staged_refuses_outside_its_gate(pool_comm, monkeypatch, case):
+    """Nothing is staged off the switch, off the custom path, under capture, past
+    the pool, or (rows) where the scatter would run on pynccl."""
+    group = sequence_parallel.get_tp_group()
+    monkeypatch.setattr(group.device_communicator, "ca_comm", pool_comm)
+    monkeypatch.setattr(kimi, "get_tensor_model_parallel_rank", lambda: 0)
+    kwargs = {"custom": case != "not-custom", "staged_io": case != "switch-off"}
+    rows = sequence_parallel.SequenceParallel(16, WORLD, 0, **kwargs)
+    like = torch.empty(16, LATENT, dtype=torch.bfloat16)
+    shape = (2, 1 << 20) if case == "too-big" else (2, LATENT)
+    if case == "capturing":
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    if case == "pynccl":
+        monkeypatch.setattr(pool_comm, "should_custom_rs", lambda x, dim: False)
+        assert rows.staged(shape, torch.bfloat16) is not None
+        assert rows.staged_rows(like) is None
+        return
+    assert rows.staged(shape, torch.bfloat16) is None
+    if case != "too-big":
+        assert rows.staged_rows(like) is None
+
+
+@pytest.mark.parametrize("tokens", [8, 13, 1027])
+def test_pool_io_and_add3_keep_the_resident_stack_bit_for_bit(
+    pool_comm, resident, monkeypatch, tokens
+):
+    """With both switches the resident stack's outputs keep every bit; each row
+    tail's routed reduce-scatter and each row mix's gather read the pool in
+    place, and its two residual adds are one add3."""
+    from atom.model_ops.kimi_k3 import add3 as add3_module
+
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4")
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1")
+    group = sequence_parallel.get_tp_group()
+    monkeypatch.setattr(group.device_communicator, "ca_comm", pool_comm)
+    add3 = add3_module.add3_
+    monkeypatch.setattr(add3_module, "add3_", _logs("add3", add3))
+    model = resident.build(BLOCK)
+    resident.link(model)
+    inputs = _inputs(tokens)
+    base = resident.forward(model, inputs)
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_TAIL_POOL_IO", "1")
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_TAIL_ADD3", "1")
+    both = resident.forward(model, inputs)
+    chunk = -(-tokens // WORLD)
+    for rank, ((want, want_log), (got, log)) in enumerate(zip(base, both)):
+        hidden, aggregate, aux, (residual, _, _, bank) = got
+        assert torch.equal(hidden, want[0]) and not hidden.isnan().any()
+        assert torch.equal(aggregate, want[1]) and torch.equal(aux, want[2])
+        for kept_rows, want_rows in ((residual, want[3][0]), (bank, want[3][3])):
+            assert torch.equal(
+                _owned(tokens, rank, kept_rows), _owned(tokens, rank, want_rows)
+            )
+        real = max(0, min(chunk, tokens - rank * chunk))
+        assert log.count(("add3", real)) == 2  # one a row tail
+        assert log.count(("reduce_scatter_reg", chunk * WORLD)) == 2
+        assert log.count(("all_gather_reg", chunk)) == 4  # the four row mixes
+        moved = ("custom_reduce_scatter", "custom_all_gather")
+        assert (
+            sum(name in moved for name, _ in want_log)
+            - sum(name in moved for name, _ in log)
+            == 2 + 4
+        )
+
+
+@pytest.mark.parametrize("tokens", [13, 16])
+def test_pool_io_with_side_rs_stages_the_routed_rows(
+    pool_comm, logged, side, monkeypatch, tokens
+):
+    """On a side-RS step (group RS on but unused) the routed experts still
+    write into the pool and their reduce-scatter reads it in place; the
+    shared one stays on the side stream. Same sums."""
+    forward = _row_layer_forward(monkeypatch, "1", tokens)
+    group = sequence_parallel.get_tp_group()
+    monkeypatch.setattr(group.device_communicator, "ca_comm", pool_comm)
+    for name, value in (
+        ("ATOM_KIMI_K3_ROW_SHARD_CUSTOM_COMM", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_PYNCCL_RS_MIB", _PYNCCL_RS_MIB),
+        ("ATOM_KIMI_K3_ROW_SHARD_GROUP_RS", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS", "1"),
+        ("ATOM_KIMI_K3_ROW_SHARD_SIDE_RS_MIN_TOKENS", str(tokens)),
+    ):
+        monkeypatch.setenv(name, value)
+    base = logged(forward)
+    monkeypatch.setenv("ATOM_KIMI_K3_ROW_TAIL_POOL_IO", "1")
+    rows = -(-tokens // WORLD) * WORLD
+    for (want, want_log), (got, log) in zip(base, logged(forward)):
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+        assert _comm_log(want_log) == [
+            ("pynccl_reduce_scatter", rows),
+            ("pynccl_reduce_scatter", rows),
+            ("custom_reduce_scatter", rows),
+        ]
+        assert _comm_log(log) == _comm_log(want_log)[:2]
+        assert log.count(("reduce_scatter_reg", rows)) == 1
