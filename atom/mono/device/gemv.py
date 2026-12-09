@@ -298,12 +298,14 @@ def dma_x4(r, voff, base, imm, cpol):
     Inline asm, opaque to the compiler, which therefore neither counts it in
     its own vmcnt waits nor sees the LDS write (as the intrinsic it would wait
     vmcnt(0) before every LDS read of the kernel): the caller waits for it
-    (``dma_wait``) and barriers before the rows are read."""
+    (``dma_wait``) and barriers before the rows are read. A SALU write of M0
+    takes a wait state before an LDS-DMA load reads it (CDNA3 ISA, required
+    NOPs): the ``s_nop 0``, which the hazard recognizer cannot add inside asm."""
     m0 = "s_mov_b32 m0, $0" if imm == 0 else f"s_add_u32 m0, $0, {imm}"
     llvm.InlineAsmOp(
         None,
         [fx.Int32(base).ir_value(), fx.Int32(voff).ir_value(), r],
-        m0 + "\n\tbuffer_load_dwordx4 $1, $2, 0 offen" + cpol + " lds",
+        m0 + "\n\ts_nop 0\n\tbuffer_load_dwordx4 $1, $2, 0 offen" + cpol + " lds",
         "s,v,s,~{m0},~{scc}",
         has_side_effects=True,
     )
