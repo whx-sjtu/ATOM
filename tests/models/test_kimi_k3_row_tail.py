@@ -591,7 +591,12 @@ def _merge_front(monkeypatch, blocks):
     merged = torch.cat([gate_up, w["gate"].t(), w["down"].t()])
     for block in blocks:
         block.front_proj.merged_weight = merged
-    gemm = _logs("front_rows", lambda x, weight, otype: x @ weight.t())
+
+    def front(x, weight, otype, out=None):
+        y = x @ weight.t()
+        return y if out is None else out.copy_(y)
+
+    gemm = _logs("front_rows", front)
     monkeypatch.setattr(kimi, "tgemm", SimpleNamespace(mm=gemm))
 
 
@@ -2607,12 +2612,13 @@ def test_pool_io_and_add3_keep_the_resident_stack_bit_for_bit(
 
 
 @pytest.mark.parametrize("tokens", [13, 16])
-def test_pool_io_with_side_rs_stages_the_routed_rows(
+def test_pool_io_with_side_rs_stages_the_front_and_routed_rows(
     pool_comm, logged, side, monkeypatch, tokens
 ):
-    """On a side-RS step (group RS on but unused) the routed experts still
-    write into the pool and their reduce-scatter reads it in place; the
-    shared one stays on the side stream. Same sums."""
+    """On a side-RS step (group RS on but unused) the merged front GEMM and the
+    routed experts write into the pool and their gather / reduce-scatter read
+    it in place; the shared reduce-scatter stays on the side stream. Same
+    sums."""
     forward = _row_layer_forward(monkeypatch, "1", tokens)
     group = sequence_parallel.get_tp_group()
     monkeypatch.setattr(group.device_communicator, "ca_comm", pool_comm)
@@ -2636,3 +2642,9 @@ def test_pool_io_with_side_rs_stages_the_routed_rows(
         ]
         assert _comm_log(log) == _comm_log(want_log)[:2]
         assert log.count(("reduce_scatter_reg", rows)) == 1
+        # The front GEMM's rows: one gather on the registered path instead.
+        assert log.count(("all_gather_reg", rows // WORLD)) == 1
+        gathers = ("custom_all_gather", "all_gather")
+        assert sum(e[0] in gathers for e in want_log) - 1 == sum(
+            e[0] in gathers for e in log
+        )

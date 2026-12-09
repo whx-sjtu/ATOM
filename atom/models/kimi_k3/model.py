@@ -1203,8 +1203,11 @@ class KimiSparseMoeBlock(nn.Module):
                 if hidden_rows is None:
                     hidden_rows = rows.shard(hidden_states)
                 sizes = [self.num_experts, self.moe_hidden_size]
+                # The gather is the next collective, so the GEMM may write its pool.
+                out = rows.staged((hidden_rows.shape[0], sum(sizes)), dtypes.bf16)
+                front = merged[-sum(sizes) :]
                 gathered = rows.gather(
-                    tgemm.mm(hidden_rows, merged[-sum(sizes) :], otype=dtypes.bf16)
+                    tgemm.mm(hidden_rows, front, otype=dtypes.bf16, out=out)
                 )
                 router_logits, routed_input = gathered.split(sizes, dim=-1)
                 return router_logits, routed_input

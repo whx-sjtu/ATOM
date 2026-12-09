@@ -1789,12 +1789,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_ROW_TAIL_ZEROS_BESIDE_GATHER": lambda: (
         os.getenv("ATOM_KIMI_K3_ROW_TAIL_ZEROS_BESIDE_GATHER", "0") == "1"
     ),
-    # On an eager row-sharded Kimi step, the routed experts (when the routed
-    # reduce-scatter takes AITER's custom kernel) and the resident residual mix
-    # write straight into the TP group's custom all-reduce input pool, and that
-    # reduce-scatter / gather reads them there instead of copying them in first
-    # (one hipMemcpyAsync less each, 2 a layer). Same kernels, same values.
-    # Off by default.
+    # On an eager row-sharded Kimi step, the router/latent front GEMM, the
+    # routed experts (when the routed reduce-scatter takes AITER's custom
+    # kernel) and the resident residual mix write straight into the TP group's
+    # custom all-reduce input pool, and the gather / reduce-scatter after each
+    # reads it there instead of copying it in first (one hipMemcpyAsync less
+    # each, up to 3 a layer). Same kernels, same values. Off by default.
     "ATOM_KIMI_K3_ROW_TAIL_POOL_IO": lambda: (
         os.getenv("ATOM_KIMI_K3_ROW_TAIL_POOL_IO", "0") == "1"
     ),
