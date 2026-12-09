@@ -1274,6 +1274,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES": lambda: max(
         1, int(os.getenv("ATOM_KIMI_K3_KDA_FUSED_MAX_WAVES", "2"))
     ),
+    # Launch that fused kernel in at most 256 VGPRs (two programs a CU) when
+    # one program a CU would take more than one round. Bit-identical outputs
+    # and buffers; off by default until measured.
+    "ATOM_KIMI_K3_KDA_FUSED_LEAN": lambda: (
+        os.getenv("ATOM_KIMI_K3_KDA_FUSED_LEAN", "0") == "1"
+    ),
     # Prefill causal conv1d (channel-last, no prefix caching) with a
     # [tokens x channels] tile per program instead of the 8-token row kernel.
     # Bit-identical output at Kimi-K3's shape (width 4, no bias). On by

@@ -2881,6 +2881,8 @@ class KimiKDAAttention(nn.Module):
                         self.tp_size, num_seqs, nlh, num_cus, max_waves
                     )
                 fused = False
+            # Two programs a CU only pay once one a CU would need a second round.
+            lean = envs.ATOM_KIMI_K3_KDA_FUSED_LEAN and num_seqs * nlh > num_cus
         if fused:
             gate = None
         elif self.fuse_f_a_quant:
@@ -3003,6 +3005,7 @@ class KimiKDAAttention(nn.Module):
                 o=out,
                 lower_bound=self._kda_gate_lower_bound,
                 fork_slots=kda_metadata.replayssm_fork_slots,
+                lean=lean,
             )
         elif kda_metadata.num_decodes > 0:
             # Slice the per-token cache-slot indices once (used for both the
