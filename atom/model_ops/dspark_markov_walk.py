@@ -78,6 +78,19 @@ def _val(word):
 
 
 @triton.jit
+def _now(x):
+    """The 100 MHz GPU real-time clock (``TRACE`` only)."""
+    return tl.inline_asm_elementwise(
+        "s_memrealtime $0\ns_waitcnt lgkmcnt(0)",
+        "=s,s",
+        [x],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _walk_logits(
     prev,
     base_ptr,
@@ -130,6 +143,7 @@ def _markov_walk_kernel(
     w1_ptr,
     w2_ptr,
     peers_ptr,  # [tp] int64: every rank's workspace address (uncached int64 words)
+    trace_ptr,  # TRACE: int64 clock stamps
     tp_rank,
     num_rows,
     num_draft,
@@ -152,6 +166,9 @@ def _markov_walk_kernel(
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_TILE: tl.constexpr,
+    RANK_P2: tl.constexpr,
+    W2_RESIDENT: tl.constexpr,
+    TRACE: tl.constexpr,
 ):
     tile = tl.program_id(0)
     offs_row = tl.arange(0, BLOCK_ROW)
@@ -174,32 +191,70 @@ def _markov_walk_kernel(
             mask=row_mask,
         )
     prev = prev.to(tl.int64)
+    if W2_RESIDENT:
+        # the tile's whole W2^T, read once for all T positions and held in
+        # registers; one K = rank dot a position runs the same MFMAs in the
+        # same K order as the BLOCK_K loop
+        offs_r = tl.arange(0, RANK_P2)
+        r_ok = offs_r < rank
+        w2_all = tl.load(
+            w2_ptr
+            + (vocab_offset + offs_v[None, :]).to(tl.int64) * stride_w2_vocab
+            + offs_r[:, None],
+            mask=v_mask[None, :] & r_ok[:, None],
+            other=0.0,
+        )
     for k in range(num_draft):
         step = epoch + k + 1
         par = step & 1
         tag = step & 16383
+        if TRACE:  # noqa: SIM102 -- a constexpr test, then a runtime one
+            if tile == 0:
+                tl.store(trace_ptr + k * 8, _now(tile))
         # 1. the tile: stage 1
-        vals = _walk_logits(
-            prev,
-            base_ptr + k * stride_base_pos,
-            w1_ptr,
-            w2_ptr,
-            offs_row,
-            offs_v,
-            row_mask,
-            v_mask,
-            rank,
-            stride_base_row,
-            stride_w1_vocab,
-            stride_w2_vocab,
-            vocab_offset,
-            BLOCK_ROW,
-            BLOCK_V,
-            BLOCK_K,
-        )
+        if W2_RESIDENT:
+            embed = tl.load(
+                w1_ptr + prev[:, None].to(tl.int64) * stride_w1_vocab + offs_r[None, :],
+                mask=row_mask[:, None] & r_ok[None, :],
+                other=0.0,
+            )
+            base = tl.load(
+                base_ptr
+                + k * stride_base_pos
+                + offs_row[:, None].to(tl.int64) * stride_base_row
+                + offs_v[None, :],
+                mask=row_mask[:, None] & v_mask[None, :],
+                other=0.0,
+            )
+            vals = tl.where(
+                v_mask[None, :],
+                base.to(tl.float32) + tl.dot(embed, w2_all),
+                float("-inf"),
+            )
+        else:
+            vals = _walk_logits(
+                prev,
+                base_ptr + k * stride_base_pos,
+                w1_ptr,
+                w2_ptr,
+                offs_row,
+                offs_v,
+                row_mask,
+                v_mask,
+                rank,
+                stride_base_row,
+                stride_w1_vocab,
+                stride_w2_vocab,
+                vocab_offset,
+                BLOCK_ROW,
+                BLOCK_V,
+                BLOCK_K,
+            )
         tile_max, tile_idx = argmax_lowest_id(
             vals, offs_v[None, :], v_mask[None, :], 2147483647
         )
+        if TRACE:
+            tl.store(trace_ptr + num_draft * 8 + k * num_tiles + tile, _now(tile))
         code = tl.where(tile_idx != 2147483647, tile_idx + vocab_offset, 262143)
         tl.atomic_xchg(
             ws_ptr + PART + (par * num_tiles + tile) * MAXR + offs_row,
@@ -229,6 +284,8 @@ def _markov_walk_kernel(
             t_ids = tl.where(t_mask[None, :] & (t_ids != 262143), t_ids, 2147483647)
             best, winner = argmax_lowest_id(t_vals, t_ids, t_mask[None, :], 2147483647)
             mine = _pack(best, tl.where(winner == 2147483647, 0, winner), tag)
+            if TRACE:
+                tl.store(trace_ptr + k * 8 + 2, _now(tile))
             for j in tl.static_range(NR):
                 peer = tl.load(peers_ptr + j).to(tl.pointer_type(tl.int64))
                 tl.atomic_xchg(
@@ -238,6 +295,9 @@ def _markov_walk_kernel(
                     sem="relaxed",
                     scope="sys",
                 )
+        if TRACE:  # noqa: SIM102 -- a constexpr test, then a runtime one
+            if tile == 0:
+                tl.store(trace_ptr + k * 8 + 3, _now(tile))
         # 3. every program: all ranks' words, `_argmax_gather_kernel`'s pick
         boxes = ws_ptr + MBOX + (par * NR + ranks[None, :]) * MAXR + offs_row[:, None]
         here = row_mask[:, None] & r_mask[None, :]
@@ -245,6 +305,9 @@ def _markov_walk_kernel(
         got = tl.atomic_add(boxes, none, mask=here, sem="relaxed", scope="sys")
         while tl.sum((here & (((got >> 18) & 16383) != tag)).to(tl.int32)) > 0:
             got = tl.atomic_add(boxes, none, mask=here, sem="relaxed", scope="sys")
+        if TRACE:  # noqa: SIM102 -- a constexpr test, then a runtime one
+            if tile == 0:
+                tl.store(trace_ptr + k * 8 + 4, _now(tile))
         for j in tl.static_range(NR):
             word = tl.sum(tl.where(ranks[None, :] == j, got, 0), axis=1)
             val = _val(word)
@@ -305,7 +368,15 @@ def walk_applies(base_logits, out_ids, vocab_start, ws) -> bool:
 
 
 def markov_walk_tp(
-    base_logits, anchor_ids, out_ids, markov_w1, markov_w2, vocab_start, ws
+    base_logits,
+    anchor_ids,
+    out_ids,
+    markov_w1,
+    markov_w2,
+    vocab_start,
+    ws,
+    w2_resident: bool = False,
+    trace: torch.Tensor | None = None,
 ) -> None:
     """``out_ids`` ``[B, T + 1]``: ``anchor_ids``, then the T ids
     `dspark_markov_argmax_tp` would write, in one launch (the anchor copy
@@ -321,6 +392,7 @@ def markov_walk_tp(
         markov_w1,
         markov_w2,
         ws.peer.signal_tab,
+        ws.peer.signal_tab if trace is None else trace,
         ws.rank,
         bs,
         num_draft,
@@ -343,6 +415,9 @@ def markov_walk_tp(
         BLOCK_V=BLOCK_V,
         BLOCK_K=BLOCK_K,
         BLOCK_TILE=triton.next_power_of_2(ws.num_tiles),
+        RANK_P2=triton.next_power_of_2(markov_w2.shape[1]),
+        W2_RESIDENT=w2_resident,
+        TRACE=trace is not None,
         num_warps=geo.num_warps,
         num_stages=2,
     )
