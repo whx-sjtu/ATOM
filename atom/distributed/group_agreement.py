@@ -11,6 +11,8 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 
+from atom.utils import envs
+
 
 def group_max_each(values: Sequence[int], group) -> tuple[int, ...]:
     """For each position of ``values``, the largest any rank of ``group``
@@ -41,6 +43,20 @@ def group_min(value: int, group) -> int:
 def group_agree(ok: bool, group) -> bool:
     """True when every rank of ``group`` passed ``ok`` true."""
     return not group_max(int(not ok), group)
+
+
+def kv_ready_barrier(world_cpu_group) -> None:
+    """Wait until every rank has built its KV cache.
+
+    By default a device barrier on the default group. ATOM_KV_RECLAIM: the
+    same wait on the world CPU group after this rank's device work, so the
+    default group never builds an RCCL communicator for its one collective.
+    """
+    if envs.ATOM_KV_RECLAIM:
+        torch.cuda.synchronize()
+        dist.barrier(group=world_cpu_group)
+    else:
+        dist.barrier()
 
 
 class AgreedKvBudget(NamedTuple):
