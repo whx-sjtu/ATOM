@@ -26,6 +26,7 @@ Also here: the sparse indexer's DCP support -- the decode candidate exchange
 (fused into one aiter op) and the sparse-prefill owned-slot filter.
 """
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -1200,6 +1201,10 @@ _MAILBOX_LAUNCHES: dict = {}
 # combine's token tile steps from 4 to 8, and leads again from 384. 2^21 is
 # 128 tokens on GLM-5.2 and 170 on Kimi-K3.
 _MAILBOX_MAX_ELEMS = 1 << 21
+# ``defer_mailbox_merge``'s list while one is open, else None
+_DEFERRED: list | None = None
+# the one shape a deferred merge has: Kimi-K3 at DCP8, 12 heads a rank x 128
+_DEFER_SHAPE = (8, 12, 128)
 
 
 def _mailbox_key(cp_group, heads, dim):
@@ -1280,10 +1285,79 @@ def _combine_takes_a_gate(combine) -> bool:
     return False
 
 
+@contextlib.contextmanager
+def defer_mailbox_merge():
+    """Inside, the decode merge a mailbox would take is not launched when it
+    is bf16, gated, row-masked and 8 ranks of 12 heads x 128 (Kimi-K3 mono
+    K2's ``dcp_merge``, which merges in its own launch): its inputs go into
+    the yielded list as ``(out [tokens, 96, 128] bf16, lse [tokens, 96] f32,
+    row_counts int32 [tokens], gate [tokens, 1536] bf16)``, the gate is taken,
+    and the merge returns an empty [tokens, 12, 128] that launch fills. A
+    merge that does not fit runs as it would have and leaves the list as it
+    was. Every input to the choice is the same on every rank."""
+    global _DEFERRED
+    assert _DEFERRED is None, "defer_mailbox_merge does not nest"
+    _DEFERRED = []
+    try:
+        yield _DEFERRED
+    finally:
+        _DEFERRED = None
+
+
+def _defer_merge(cp_attn_out, cp_attn_lse, cp_group, owned_counts, quant_dtype, gate):
+    """``defer_mailbox_merge``'s record and empty rows, or None (not deferred)."""
+    tokens, heads, dim = cp_attn_out.shape
+    ranks, hl, d = _DEFER_SHAPE
+    if (
+        cp_group.world_size != ranks
+        or heads != ranks * hl
+        or dim != d
+        or cp_attn_out.dtype != torch.bfloat16
+        or cp_attn_out.stride() != (heads * dim, dim, 1)
+        or quant_dtype is not None
+        or gate is None
+        or owned_counts is None
+        or _DEFERRED
+    ):
+        return None
+    lse = cp_attn_lse.to(torch.float32).contiguous()
+    rows = owned_counts[:tokens]
+    if (
+        tuple(lse.shape) != (tokens, heads)
+        or rows.dtype != torch.int32
+        or rows.shape != (tokens,)
+        or not rows.is_contiguous()
+    ):
+        return None
+    g = gate()
+    if not (
+        g.dtype == torch.bfloat16
+        and g.dim() == 2
+        and tuple(g.shape) == (tokens, hl * dim)
+        and g.stride(1) == 1
+        and g.stride(0) % 2 == 0
+        and g.data_ptr() % 4 == 0
+    ):
+        # taken already, and only the deferred merge would apply it: a static
+        # property of the deployment, the same on every rank
+        raise RuntimeError(
+            f"defer_mailbox_merge: output gate {tuple(g.shape)} {g.dtype} "
+            f"strides {g.stride()}, not [{tokens}, {hl * dim}] bf16 row-dense"
+        )
+    _DEFERRED.append((cp_attn_out, lse, rows, g))
+    return cp_attn_out.new_empty((tokens, hl, dim))
+
+
 def _dcp_mailbox_merge(
     cp_attn_out, cp_attn_lse, cp_group, owned_counts, quant_dtype, gate=None
 ):
     """The mailbox merge, or None when this call cannot take it."""
+    if _DEFERRED is not None:
+        deferred = _defer_merge(
+            cp_attn_out, cp_attn_lse, cp_group, owned_counts, quant_dtype, gate
+        )
+        if deferred is not None:
+            return deferred
     if cp_group.world_size == 1 or not torch.cuda.is_current_stream_capturing():
         return None
     tokens, heads, dim = cp_attn_out.shape

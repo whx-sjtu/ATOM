@@ -192,10 +192,18 @@ def load_core(c):
     s, tid = c["S"], c["tid"]
     words = s * OK // 8
     row = OK + LDS_PAD
+    # K2's ``dcp_merge``: rows this launch merged, read at device scope
+    cm = c.get("core_cm", 0)
     for i in range_constexpr((words + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, words - 1)
         v = fx.Vector(
-            bo.buffer_load(rsrc(c["args"]["core"]), e * 4, vec_width=4, dtype=T.i32)
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                e * 4,
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=cm,
+            )
         )
         t = e // (OK // 8)
         k = e % (OK // 8) * 8

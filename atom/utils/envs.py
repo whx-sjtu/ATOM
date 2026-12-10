@@ -935,6 +935,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Kimi K2 front, the same sums, off until its A/B: past one token group the
     # early GEMVs' x staged by LDS DMA (three units in flight, no registers).
     "ATOM_MONO_K2_EARLY_DMA": lambda: os.getenv("ATOM_MONO_K2_EARLY_DMA", "0") == "1",
+    # Kimi K2 on the DSA layers, the same bits, off until its A/B: up to 16
+    # rows the DCP8 LSE merge (aiter's gated mailbox combine) runs inside K2,
+    # its launch gone (K2Build.dcp_merge).
+    "ATOM_MONO_K2_DCP_MERGE": lambda: os.getenv("ATOM_MONO_K2_DCP_MERGE", "0") == "1",
     # Kimi K2 front A/B within one run (debug): the K2 front switches named
     # (K2Build fields, comma-separated, e.g. "route_fast,early_dma") on at the
     # layers of every other block of 4 (4..7, 12..15, ..); their builds carry
