@@ -332,11 +332,16 @@ def plain_bytes(key: K2Build) -> int:
 
 
 @traced
-def stage_oproj(c, gi):
+def stage_oproj(c, gi, take=None):
     """o_proj tasks gi, gi + 256 (< 448): every task's weights in flight at
     once (one memory latency, not two), then the MFMAs, a token group's core
     rows at a time. A CTA with one task loads its own slab again for the
-    round it skips (cache hits), not task 447's on 64 CTAs at once."""
+    round it skips (cache hits), not task 447's on 64 CTAs at once.
+    ``take`` (``dcp_merge``): the second round's task instead, a combine
+    CTA's (``stage_oproj_merged``)."""
+    if const_expr(take is not None):
+        stage_oproj_merged(c, [gi, take])
+        return
     # K2's bf16 GEMV weights (here, the MoE's early / shared down / up) a load
     # two slabs of 8 rows (``gemv.chunk_ops`` paired)
     ops = [
@@ -353,6 +358,31 @@ def stage_oproj(c, gi):
             t = gi + BLOCKS * j
             if t < OTASKS:
                 k2a.stage_o(cg, t, ops[j])
+
+
+@traced
+def stage_oproj_merged(c, tasks):
+    """``stage_oproj`` of a ``dcp_merge`` build's AttnRes CTA: its tasks
+    ``tasks`` (one round each; past 447 none), after the merged core rows."""
+    ops = [
+        k2a.o_loads(c, k2a.o_task_or(tasks[0], tasks[j]), paired=True)
+        for j in range(O_ROUNDS)
+    ]
+    dm.wait_core(c)
+    k2a.load_core(c)
+    for j in range_constexpr(O_ROUNDS):
+        if tasks[j] < OTASKS:
+            k2a.stage_o(c, tasks[j], ops[j])
+
+
+def merged_tasks(bid, s):
+    """A ``dcp_merge`` build's AttnRes CTA bid: its own o_proj task and the
+    one it takes over from combine CTA bid - ``dm.ctas`` (none past 2
+    ``dm.ctas``: its second round's task, past 447). The combine CTAs take
+    none: their weights would otherwise load only after their combine, and
+    every AttnRes column waits on the slowest task."""
+    n = dm.ctas(s)
+    return o_slot(bid), (bid < 2 * n).select(o_slot(bid - n), o_slot(bid) + BLOCKS)
 
 
 @traced
@@ -699,7 +729,14 @@ def build(key: K2Build):
         # ---- AttnRes: the reduced o_proj -> x; then route
         if bid < NA:
             enter_stage("k2.o")
-            stage_oproj(c, o_slot(bid))
+            if const_expr(key.dcp_merge):
+                # bound before the traced ``if``: a name its branch binds is
+                # not seen past it
+                first, take = merged_tasks(bid, s)
+                if bid >= dm.ctas(s):
+                    stage_oproj(c, first, take)
+            else:
+                stage_oproj(c, o_slot(bid))
             stage_attnres(c, bid, 0, on, tls)
             stamp(on, tls, tid, 13)
             stage_routes(c, bid)

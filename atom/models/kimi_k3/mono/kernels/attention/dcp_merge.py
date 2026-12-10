@@ -8,7 +8,8 @@ Sparse MLA leaves every rank the partial attention of its KV shard for all
 96 heads, already through W_UV (project-before-merge): ``o`` [S, 96, 128]
 bf16 and ``lse`` [S, 96] f32. Head h of rank p's twelve is p's to merge.
 
-    push (a wave a (token, head), over every CTA's first wave first)
+    push (a wave a (token, head), over the CTAs past the combine's, their
+              first wave first)
               this rank's rows of the 8 ranks' head h -> each owner's CMB,
               this rank's slot: tagged pairs, lanes 0 .. 31 two words each;
               the LSE pair from lanes 32 .., -inf where this rank owns no key
@@ -69,6 +70,19 @@ def ctas(s: int) -> int:
 assert ctas(MAX_ROWS) <= 56
 
 
+def push_slots(s: int) -> int:
+    """The CTAs that push, past the combine's: a combine wave's polls never
+    wait behind a push's system-scope stores (vmcnt retires in order)."""
+    return BLOCKS - ctas(s)
+
+
+def push_task(c, i):
+    """Pass i's push task of this wave (one a wave, a CTA's first waves
+    first), and whether this CTA pushes at all."""
+    b = c["bid"] - ctas(c["S"])
+    return (c["wave"] + WAVES * i) * push_slots(c["S"]) + b, b >= 0
+
+
 def cmb_pairs(s: int) -> int:
     """The CMB region: [source rank][token][own head][CW]."""
     return TP * s * NH * CW
@@ -87,14 +101,14 @@ def core_bytes(s: int) -> int:
 def stage_uv_push(c):
     """``dcp_uv``: head gh's latent rows (token lane % 16) against W_UV rows
     16 vc .. of the head -> bf16 -> the head's owner's CMB, this rank's slot
-    (lane: rows 16 vc + 4 (lane // 16) .., two words). A wave a (gh, vc), the
-    waves over every CTA first."""
-    s, bid, lane, wave, a = c["S"], c["bid"], c["lane"], c["wave"], c["args"]
+    (lane: rows 16 vc + 4 (lane // 16) .., two words). A wave a (gh, vc)
+    (``push_task``)."""
+    s, lane, a = c["S"], c["lane"], c["args"]
     nt = NG * VC
-    nw = BLOCKS * WAVES
+    nw = push_slots(s) * WAVES
     for i in range_constexpr((nt + nw - 1) // nw):
-        g = (wave + WAVES * i) * BLOCKS + bid
-        if g < nt:
+        g, pushes = push_task(c, i)
+        if pushes & (g < nt):
             t = fx.min(lane % 16, s - 1)
             kq = (lane // 16) * 8
             gh = g // VC
@@ -133,13 +147,13 @@ def stage_push(c, data=True):
     """This rank's partials of own head h of every rank, token t -> that
     rank's CMB at this rank's slot (``cmb_pair``); without ``data`` the LSE
     pairs only (``stage_uv_push`` sends the rows)."""
-    s, bid, lane, wave, a = c["S"], c["bid"], c["lane"], c["wave"], c["args"]
+    s, lane, a = c["S"], c["lane"], c["args"]
     nr = s * NH
-    nw = BLOCKS * WAVES
+    nw = push_slots(s) * WAVES
     ln = lane % 32
     for i in range_constexpr((nr + nw - 1) // nw):
-        g = (wave + WAVES * i) * BLOCKS + bid
-        if g < nr:
+        g, pushes = push_task(c, i)
+        if pushes & (g < nr):
             t = g // NH
             h = g % NH
             ws = [

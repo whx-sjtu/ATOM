@@ -97,22 +97,36 @@ def test_every_other_region_keeps_its_offset(s):
 
 @pytest.mark.parametrize("s", range(1, dm.MAX_ROWS + 1))
 def test_push_combine_and_core_cover_each_item_once(s):
-    # push: wave w of CTA b, pass i -> item (t, h) of this rank's 8 owners
-    nr, nw = s * dm.NH, BLOCKS * WAVES
-    pushed = [
-        (w + WAVES * i) * BLOCKS + b
-        for i in range(-(-nr // nw))
-        for w in range(WAVES)
-        for b in range(BLOCKS)
-    ]
-    pushed = [g for g in pushed if g < nr]
-    assert sorted(pushed) == list(range(nr))
+    # push: wave w of CTA b past the combine's, pass i -> item (t, h) of this
+    # rank's 8 owners; the W_UV push likewise, an item (head, 16 v rows)
+    for nr in (s * dm.NH, dm.NG * dm.VC):
+        slots = dm.push_slots(s)
+        pushed = [
+            (w + WAVES * i) * slots + b - dm.ctas(s)
+            for i in range(-(-nr // (slots * WAVES)))
+            for w in range(WAVES)
+            for b in range(dm.ctas(s), BLOCKS)
+        ]
+        assert sorted(g for g in pushed if g < nr) == list(range(nr))
+    nr = s * dm.NH
+    # o_proj: every task once; the combine CTAs none, their tasks on the
+    # AttnRes CTAs past them (``layer.merged_tasks``)
+    tasks = []
+    for b in range(BLOCKS):
+        if b >= k2.O0:
+            tasks += [k2.o_slot(b), k2.o_slot(b) + BLOCKS]
+        elif b >= dm.ctas(s):
+            n = dm.ctas(s)
+            tasks += [
+                k2.o_slot(b),
+                k2.o_slot(b - n) if b < 2 * n else k2.o_slot(b) + BLOCKS,
+            ]
+    assert sorted(t for t in tasks if t < k2.OTASKS) == list(range(k2.OTASKS))
     # combine: CTA b < ctas(s), wave w -> item WAVES b + w (past the last
-    # one: no store); one o_proj task each
+    # one: no store)
     items = [b * WAVES + w for b in range(dm.ctas(s)) for w in range(WAVES)]
     assert sorted(i for i in items if i < nr) == list(range(nr))
-    assert len(items) - nr < WAVES
-    assert all(k2.o_slot(b) + BLOCKS >= k2.OTASKS for b in range(dm.ctas(s)))
+    assert len(items) - nr < WAVES and 2 * dm.ctas(s) <= k2.O0
     # CMB slots: disjoint, inside the region, 16 B aligned
     slots = {
         dm.cmb_pair(s, src, t, h)
