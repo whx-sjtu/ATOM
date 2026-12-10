@@ -30,7 +30,10 @@ mod 2**14. Slots are double-buffered by the step's parity: no program can
 write step ``t + 2`` before every program of every rank read step ``t`` (that
 write follows its own step ``t + 1`` wait, which needs every program's step
 ``t + 1`` word, each sent after that program's step ``t`` reads), so a slot
-holds step ``t`` or ``t - 2`` and an equal tag is exact. Waits poll this
+holds step ``t`` or ``t - 2`` and an equal tag is exact. That needs every
+slot written every step, so a tile sends all ``MAXR`` rows whatever ``B``
+is: a row left unwritten while ``B`` was small would keep an old tag that
+can equal a later step's (mod 2**14) and pass a wait. Waits poll this
 rank's own uncached memory with relaxed system-scope atomics (a plain or
 volatile load in a spin loop is the compiler's to cache or hoist: Triton 3.8
 dropped `volatile` and a walk hung); the writes are the tiles' sends. All
@@ -233,11 +236,12 @@ def _markov_walk_kernel(
                 mask=row_mask[:, None] & v_mask[None, :],
                 other=0.0,
             )
+            # the base after the dot, as the K loop adds it: Triton folds
+            # `base + dot(.., 0)` into dot(.., base), the base then the
+            # bias (another rounding); the select keeps the add out of it
             vals = tl.where(
-                v_mask[None, :],
-                base.to(tl.float32) + tl.dot(embed, w2_all),
-                float("-inf"),
-            )
+                v_mask[None, :], tl.dot(embed, w2_all), float("-inf")
+            ) + base.to(tl.float32)
         else:
             vals = _walk_logits(
                 prev,
@@ -274,7 +278,7 @@ def _markov_walk_kernel(
                 + ((par * NR + tp_rank) * BLOCK_TILE + tile) * MAXR
                 + offs_row,
                 word,
-                mask=row_mask,
+                mask=offs_row < MAXR,  # every row's slot: see the protocol
                 sem="relaxed",
                 scope="sys",
             )
@@ -364,13 +368,14 @@ class MarkovWalkWorkspace:
         torch.distributed.barrier(group=self.peer.group)
 
 
-def walk_applies(base_logits, out_ids, vocab_start, ws) -> bool:
+def walk_applies(base_logits, out_ids, ws) -> bool:
     """Whether `markov_walk_tp` takes this block (TP-uniform: shapes only)."""
     bs, _, vocab = base_logits.shape
     return (
         1 <= bs <= MAX_ROWS
         and triton.cdiv(vocab, BLOCK_V) == ws.num_tiles
-        and vocab_start + vocab < _ID_MASK
+        # the whole vocab's ids, not this shard's: the same answer on every rank
+        and ws.ranks * vocab < _ID_MASK
         and base_logits.stride(2) == 1
         and out_ids.stride(1) == 1
     )

@@ -625,9 +625,7 @@ class KimiK3DSparkShardedHead:
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         ws = self._markov_walk_workspace(base_logits.shape[-1])
-        if ws is not None and walk_applies(
-            base_logits, out_ids, head.vocab_start_idx, ws
-        ):
+        if ws is not None and walk_applies(base_logits, out_ids, ws):
             markov_walk_tp(
                 base_logits,
                 anchor_ids,
