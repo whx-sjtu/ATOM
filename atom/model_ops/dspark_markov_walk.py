@@ -184,6 +184,8 @@ def _markov_walk_kernel(
     # Raw addresses: off a pointer argument Triton 3.8 makes workspace reads
     # buffer loads and drops `volatile`.
     ws_ptr = tl.load(peers_ptr + tp_rank).to(tl.pointer_type(tl.int64))
+    # every rank's base, read once: a send takes its one scalar out of these
+    peer_bases = tl.load(peers_ptr + ranks, mask=ranks < NR, other=0)
     epoch = tl.load(ws_ptr, volatile=True, cache_modifier=".cv")
     prev = tl.load(anchor_ptr + offs_row * stride_anchor, mask=row_mask, other=0)
     if tile == 0:
@@ -260,7 +262,9 @@ def _markov_walk_kernel(
         # rank: a vector of peer bases is the compiler's to get wrong)
         word = _pack(tile_max, code, tag)
         for j in tl.static_range(NR):
-            peer = tl.load(peers_ptr + j).to(tl.pointer_type(tl.int64))
+            peer = tl.sum(tl.where(ranks == j, peer_bases, 0)).to(
+                tl.pointer_type(tl.int64)
+            )
             tl.atomic_xchg(
                 peer
                 + MBOX
