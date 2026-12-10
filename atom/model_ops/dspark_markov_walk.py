@@ -175,7 +175,6 @@ def _markov_walk_kernel(
     offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     v_mask = offs_v < vocab_size
     ranks = tl.arange(0, NR_P2)
-    r_mask = ranks < NR
     # the mailbox as [ROWS, NR_P2, BLOCK_TILE]: (row, rank, tile)
     m_row = tl.arange(0, ROWS)[:, None, None]
     m_rank = tl.arange(0, NR_P2)[None, :, None]
@@ -185,9 +184,6 @@ def _markov_walk_kernel(
     # Raw addresses: off a pointer argument Triton 3.8 makes workspace reads
     # buffer loads and drops `volatile`.
     ws_ptr = tl.load(peers_ptr + tp_rank).to(tl.pointer_type(tl.int64))
-    peer_ptrs = tl.load(peers_ptr + ranks, mask=r_mask, other=0).to(
-        tl.pointer_type(tl.int64)
-    )
     epoch = tl.load(ws_ptr, volatile=True, cache_modifier=".cv")
     prev = tl.load(anchor_ptr + offs_row * stride_anchor, mask=row_mask, other=0)
     if tile == 0:
@@ -260,17 +256,21 @@ def _markov_walk_kernel(
             vals, offs_v[None, :], v_mask[None, :], 2147483647
         )
         code = tl.where(tile_idx != 2147483647, tile_idx + vocab_offset, 262143)
-        # 2. the tile's word to its slot on every rank, at once
-        tl.atomic_xchg(
-            peer_ptrs[None, :]
-            + MBOX
-            + ((par * NR + tp_rank) * BLOCK_TILE + tile) * MAXR
-            + offs_row[:, None],
-            _pack(tile_max, code, tag)[:, None] + tl.zeros([1, NR_P2], tl.int64),
-            mask=row_mask[:, None] & r_mask[None, :],
-            sem="relaxed",
-            scope="sys",
-        )
+        # 2. the tile's word to its slot on every rank (one scalar address a
+        # rank: a vector of peer bases is the compiler's to get wrong)
+        word = _pack(tile_max, code, tag)
+        for j in tl.static_range(NR):
+            peer = tl.load(peers_ptr + j).to(tl.pointer_type(tl.int64))
+            tl.atomic_xchg(
+                peer
+                + MBOX
+                + ((par * NR + tp_rank) * BLOCK_TILE + tile) * MAXR
+                + offs_row,
+                word,
+                mask=row_mask,
+                sem="relaxed",
+                scope="sys",
+            )
         if TRACE:
             tl.store(trace_ptr + num_draft * 4 + k * num_tiles + tile, _now(tile))
         # 3. every rank's every tile (polls are atomics: a compiler may not
