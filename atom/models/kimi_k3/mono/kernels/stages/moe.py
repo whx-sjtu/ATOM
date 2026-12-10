@@ -69,6 +69,7 @@ from atom.mono.device.mx import (
 )
 from atom.mono.device.ops import (
     CM_DEV,
+    ballot,
     bf2_f32,
     bf16_round,
     bf_hi,
@@ -78,6 +79,7 @@ from atom.mono.device.ops import (
     hw_exp2,
     hw_rcp,
     hw_rsq,
+    lanes_below,
     ld_f32,
     pin_v,
     popcount,
@@ -95,9 +97,12 @@ from atom.mono.device.ranks import (
 )
 from atom.mono.device.select import (
     BATCH,
+    KEY_LEAST,
     count_beaten,
     entry_key,
     f32_key,
+    group_floor,
+    put_key,
     wave_compact,
     wave_floor,
     wave_kth,
@@ -649,7 +654,12 @@ def stage_route(c, t):
     The top 16 by counting (``device.select``'s one-wave form): the keys at
     least a floor of the 16th largest (``wave_floor``) compacted, each ranked
     by how many of them beat it; past ``ROUTE_CAP`` candidates a radix bit
-    search over all 896 keys (``wave_kth``), with the same order."""
+    search over all 896 keys (``wave_kth``), with the same order. Up to
+    ``LATQ_FIRST_ROWS`` rows, where the route is the later of K2's two front
+    chains, the select runs on every wave (``stage_route_fast``)."""
+    if const_expr(c["S"] <= LATQ_FIRST_ROWS):
+        stage_route_fast(c, t)
+        return
     lane, wave, red = c["lane"], c["wave"], c["red"]
     a = c["args"]
     per = E // 64
@@ -658,16 +668,9 @@ def stage_route(c, t):
     route_logits(c, t)
     if wave == 0:
         stamp(c["tl_on"], c["tls"], c["tid"], 14)
-        keys, sigs = [], []
-        for i in range_constexpr(per):
-            lg = fx.ptr_load(red + (R_LOGIT + lane + 64 * i))
-            sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
-            sc = sg + bias[i]
-            # a NaN logit (a warmup's garbage row) ranks last
-            # x == x is false only for a NaN: no isnan intrinsic here
-            live = sc == sc  # noqa: PLR0124
-            keys.append(f32_key(live.select(sc, fx.Float32(-3.0e38))))
-            sigs.append((sg == sg).select(sg, fx.Float32(0.0)))  # noqa: PLR0124
+        keys, sigs = route_keys(
+            lambda i: fx.ptr_load(red + (R_LOGIT + lane + 64 * i)), bias
+        )
         # an entry's id: the lower expert the larger, so it wins a tie
         ids = [fx.Int32(E - 1) - (lane + 64 * i) for i in range(per)]
         cand, csig = c["rcand"], c["rsig"]
@@ -682,27 +685,151 @@ def stage_route(c, t):
         if n <= ROUTE_CAP:
             _route_rank(cand, csig, n, lane, red)
         else:
-            sel = wave_kth(keys, TOPK, lane)
-            wave_compact(
-                cand,
-                ROUTE_CAP,
-                [(sel[i], keys[i], ids[i]) for i in range(per)],
-                lane,
-                [(csig, sigs)],
+            route_radix(cand, csig, keys, sigs, ids, lane, red)
+        route_put(c, t, lane, red)
+    gpu.barrier()
+
+
+def route_keys(logit, bias):
+    """Entry i's logit (``logit(i)``, read as it is keyed) and bias[i] ->
+    (sort keys, sigmoids): sigmoid (v_rcp) + bias, a NaN's key the least
+    live one, a NaN sigmoid 0."""
+    keys, sigs = [], []
+    for i in range(len(bias)):
+        sg = hw_rcp(fx.Float32(1.0) + hw_exp2(logit(i) * fx.Float32(-LOG2E)))
+        sc = sg + bias[i]
+        # a NaN logit (a warmup's garbage row) ranks last
+        # x == x is false only for a NaN: no isnan intrinsic here
+        live = sc == sc  # noqa: PLR0124
+        keys.append(f32_key(live.select(sc, fx.Float32(-3.0e38))))
+        sigs.append((sg == sg).select(sg, fx.Float32(0.0)))  # noqa: PLR0124
+    return keys, sigs
+
+
+def route_radix(cand, csig, keys, sigs, ids, lane, red):
+    """Past ``ROUTE_CAP`` candidates: wave 0's keys (expert lane + 64 i) by
+    a radix bit search (``wave_kth``), the same order."""
+    sel = wave_kth(keys, TOPK, lane)
+    wave_compact(
+        cand,
+        ROUTE_CAP,
+        [(sel[i], keys[i], ids[i]) for i in range(len(keys))],
+        lane,
+        [(csig, sigs)],
+    )
+    _route_rank(cand, csig, fx.Int32(TOPK), lane, red)
+
+
+@traced
+def route_put(c, t, lane, red):
+    """Wave 0, past the picks' ranks: the sigmoids in rank order, summed
+    serially (aiter's renorm), and token t's ROUTE (experts, weights)."""
+    total = fx.Float32(0.0)
+    for j in range_constexpr(TOPK):
+        total = total + fx.ptr_load(red + (R_SIG + j))
+    inv = fx.Float32(1.0) / total
+    if lane < TOPK:
+        me = fx.ptr_load(red + (R_EXP + lane)).bitcast(fx.Int32)
+        ms = fx.ptr_load(red + (R_SIG + lane))
+        c["put"](
+            c["route"], t * 2 * TOPK + lane, fx.min(fx.max(me, 0), fx.Int32(E - 1))
+        )
+        c["put"](c["route"], t * 2 * TOPK + TOPK + lane, ms * inv)
+
+
+# ``stage_route_fast``'s Int32 words: the route table's ``slot`` array, which
+# ``load_route`` fills only past the route (``stage_routes`` before it on its
+# CTAs, behind a barrier): ``group_floor``'s WAVES * TOPK + 1, then two words
+# a wave (its entries' candidate counts), then a wave's packed counts a lane
+RF_FLOOR = 0
+RF_WAVE = RF_FLOOR + WAVES * TOPK + 8
+RF_PART = RF_WAVE + 2 * WAVES
+RF_WORDS = RF_PART + WAVES * 64
+assert RF_WORDS <= E  # the slot array's length
+
+
+@traced
+def stage_route_fast(c, t):
+    """``stage_route`` with the select on every wave; the same picks, ranks
+    and weights.
+
+    A thread keys experts tid and tid + 512 as wave 0 keys its 14
+    (``route_keys``). The floor's 16 groups are wave 0's (expert % 16, the
+    lane's: ``group_floor``), so the same floor and candidates. Compacted by
+    ballot prefixes, wave after wave; ranked by counting, a 16-candidate block
+    a wave against candidates lane and lane + 64 (``count_beaten``), wave 0
+    summing the eight counts: an entry's rank is how many beat it, whatever
+    its slot. Past ``ROUTE_CAP`` candidates, wave 0's radix path."""
+    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    a = c["args"]
+    rs = c["rt"]["slot"]
+    es = [tid + THREADS * k for k in range(-(-E // THREADS))]
+    bias = [ld_f32(a["bias"], fx.min(e, E - 1)) for e in es]
+    route_logits(c, t)
+    stamp(c["tl_on"], c["tls"], tid, 14)
+    keys, sigs = route_keys(
+        lambda k: fx.ptr_load(red + (R_LOGIT + fx.min(es[k], E - 1))), bias
+    )
+    # past expert 895 a dead entry, below every live key
+    keys = [(es[k] < E).select(keys[k], fx.Int32(KEY_LEAST)) for k in range(len(es))]
+    ids = [fx.Int32(E - 1) - e for e in es]
+    cand, csig = c["rcand"], c["rsig"]
+    floor = group_floor(keys, TOPK, rs + RF_FLOOR, lane, wave)
+    sels = [keys[k] >= floor for k in range(len(es))]
+    bals = [ballot(sel) for sel in sels]
+    if lane == 0:
+        for k in range_constexpr(len(es)):
+            fx.ptr_store(popcount(bals[k]), rs + (RF_WAVE + len(es) * wave + k))
+    gpu.barrier()
+    # slots: the waves in order, a wave's entries k = 0, 1 in order, lanes
+    n = fx.Int32(0)
+    base = fx.Int32(0)
+    for w in range_constexpr(WAVES):
+        for k in range_constexpr(len(es)):
+            m = fx.ptr_load(rs + (RF_WAVE + len(es) * w + k))
+            base = base + (wave > w).select(m, fx.Int32(0))
+            n = n + m
+    for k in range_constexpr(len(es)):
+        slot = base + lanes_below(bals[k], lane)
+        if sels[k] & (slot < ROUTE_CAP):
+            put_key(cand, slot, keys[k], ids[k], sels[k])
+            fx.ptr_store(sigs[k], csig + slot)
+        base = base + popcount(bals[k])
+    # BATCH dead entries past the last candidate (``wave_compact``'s tail)
+    if tid < BATCH:
+        e = fx.min(n, ROUTE_CAP) + tid
+        fx.ptr_store(fx.Int32(0), cand + 2 * e)
+        fx.ptr_store(fx.Int32(KEY_LEAST), cand + (2 * e + 1))
+    gpu.barrier()
+    qs = [lane, lane + 64]
+    if n <= ROUTE_CAP:
+        # wave w: candidates 16 w .. 16 w + 15 against candidates qs
+        beaten = count_beaten(
+            cand + 2 * BATCH * wave, [entry_key(cand, q) for q in qs], BATCH
+        )
+        packed = beaten[0] | (beaten[1] << 16)
+        live = wave * BATCH < n
+        fx.ptr_store(
+            live.select(packed, fx.Int32(0)), rs + (RF_PART + 64 * wave + lane)
+        )
+        gpu.barrier()
+        if wave == 0:
+            total = fx.Int32(0)
+            for w in range_constexpr(WAVES):
+                total = total + fx.ptr_load(rs + (RF_PART + 64 * w + lane))
+            ranks = [total & 0xFFFF, (total >> 16) & 0xFFFF]
+            route_ranked(cand, csig, n, qs, ranks, red)
+            route_put(c, t, lane, red)
+    else:
+        if wave == 0:
+            per = E // 64
+            bias14 = [ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
+            keys14, sigs14 = route_keys(
+                lambda i: fx.ptr_load(red + (R_LOGIT + lane + 64 * i)), bias14
             )
-            _route_rank(cand, csig, fx.Int32(TOPK), lane, red)
-        # the sigmoids in rank order, summed serially (aiter's renorm)
-        total = fx.Float32(0.0)
-        for j in range_constexpr(TOPK):
-            total = total + fx.ptr_load(red + (R_SIG + j))
-        inv = fx.Float32(1.0) / total
-        if lane < TOPK:
-            me = fx.ptr_load(red + (R_EXP + lane)).bitcast(fx.Int32)
-            ms = fx.ptr_load(red + (R_SIG + lane))
-            c["put"](
-                c["route"], t * 2 * TOPK + lane, fx.min(fx.max(me, 0), fx.Int32(E - 1))
-            )
-            c["put"](c["route"], t * 2 * TOPK + TOPK + lane, ms * inv)
+            ids14 = [fx.Int32(E - 1) - (lane + 64 * i) for i in range(per)]
+            route_radix(cand, csig, keys14, sigs14, ids14, lane, red)
+            route_put(c, t, lane, red)
     gpu.barrier()
 
 
@@ -762,6 +889,13 @@ def _route_rank(cand, csig, n, lane, red):
     stored by rank: the sigmoid at red[R_SIG + r], the expert at red[R_EXP + r]."""
     qs = [lane, lane + 64]
     ranks = count_beaten(cand, [entry_key(cand, q) for q in qs], n)
+    route_ranked(cand, csig, n, qs, ranks, red)
+
+
+@traced
+def route_ranked(cand, csig, n, qs, ranks, red):
+    """Candidates ``qs`` of n ranked ``ranks``: the top 16 stored by rank
+    (``_route_rank``)."""
     for i in range_constexpr(2):
         q = qs[i]
         if (q < n) & (ranks[i] < TOPK):
