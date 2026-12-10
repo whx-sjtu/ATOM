@@ -23,6 +23,12 @@ bf16 and ``lse`` [S, 96] f32. Head h of rank p's twelve is p's to merge.
 The arithmetic is ``aiter.ops.flydsl.kernels.dcp_mailbox.combine``'s,
 operation for operation, so the core rows carry the same bits.
 
+``K2Build.dcp_uv`` takes W_UV in as well (``stage_uv_push``): the attention
+hands its latent ``o`` [S, 96, 512] bf16 and W_UV [96, 128, 512] bf16, a wave
+a (head, 16 v rows) multiplies them (16 bf16 MFMAs in K order, fp32) and
+pushes the bf16 rows; the LSE pairs go as above. The launch of the batched
+GEMM goes too; its sums are the MFMAs', not that kernel's: GSM8K.
+
 A peer pushes layer L's CMB only past its K2 of the layer before, whose
 all-reduce took every rank's o_proj partials, each loaded after that rank's
 combine of the DSA layer before L had read its CMB: no push lands on pairs
@@ -35,7 +41,8 @@ from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from atom.models.kimi_k3.mono.kernels.attention.kda import HD, NH
-from atom.mono.device.ops import CM_DEV, bf2_f32, bf16_pair, rsrc, traced
+from atom.mono.device import gemv
+from atom.mono.device.ops import CM_DEV, bf2_f32, bf16_pair, mfma_bf16, rsrc, traced
 from atom.mono.device.sync import publish
 from atom.mono.plan.execution import BLOCKS, WAVES
 
@@ -45,6 +52,8 @@ VW = HD // 2  # 64 words a head row
 CW = VW + 2  # CMB pairs a (source, token, head): 64 words, the LSE, a pad
 LSE_AT = VW
 LOG2E = 1.4426950408889634  # aiter's ``kernels_common.LOG2E``
+KL = 512  # kv_lora_rank: W_UV's K
+VC = HD // 16  # W_UV's 16-row chunks a head (``dcp_uv``)
 # widest step a build takes: one token group (its combine CTAs stay within the
 # first token group's AttnRes CTAs, which have one o_proj task each)
 MAX_ROWS = 16
@@ -75,9 +84,55 @@ def core_bytes(s: int) -> int:
 
 
 @traced
-def stage_push(c):
+def stage_uv_push(c):
+    """``dcp_uv``: head gh's latent rows (token lane % 16) against W_UV rows
+    16 vc .. of the head -> bf16 -> the head's owner's CMB, this rank's slot
+    (lane: rows 16 vc + 4 (lane // 16) .., two words). A wave a (gh, vc), the
+    waves over every CTA first."""
+    s, bid, lane, wave, a = c["S"], c["bid"], c["lane"], c["wave"], c["args"]
+    nt = NG * VC
+    nw = BLOCKS * WAVES
+    for i in range_constexpr((nt + nw - 1) // nw):
+        g = (wave + WAVES * i) * BLOCKS + bid
+        if g < nt:
+            t = fx.min(lane % 16, s - 1)
+            kq = (lane // 16) * 8
+            gh = g // VC
+            vc = g % VC
+            acc = fx.Vector.filled(4, 0.0, fx.Float32)
+            for kc in range_constexpr(KL // 128):
+                ops = gemv.chunk_ops(
+                    rsrc(a["dcp_wv"]), gh * HD + 16 * vc, KL, 128 * kc, lane
+                )
+                for q in range_constexpr(4):
+                    xb = fx.Vector(
+                        bo.buffer_load(
+                            rsrc(a["dcp_o"]),
+                            ((t * NG + gh) * KL + 128 * kc + 32 * q + kq) // 2,
+                            vec_width=4,
+                            dtype=T.i32,
+                        )
+                    )
+                    acc = mfma_bf16(
+                        ops[q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+                    )
+            words = [
+                bf16_pair(acc[0], acc[1]).bitcast(fx.Int32),
+                bf16_pair(acc[2], acc[3]).bitcast(fx.Int32),
+            ]
+            p = gh // NH
+            at = cmb_pair(s, c["rank"], lane % 16, gh % NH) + 8 * vc + 2 * (lane // 16)
+            if lane % 16 < s:
+                for q in range_constexpr(TP):
+                    if p == q:
+                        c["put_words"](c["peer"]["cmb"][q], at, words)
+
+
+@traced
+def stage_push(c, data=True):
     """This rank's partials of own head h of every rank, token t -> that
-    rank's CMB at this rank's slot (``cmb_pair``)."""
+    rank's CMB at this rank's slot (``cmb_pair``); without ``data`` the LSE
+    pairs only (``stage_uv_push`` sends the rows)."""
     s, bid, lane, wave, a = c["S"], c["bid"], c["lane"], c["wave"], c["args"]
     nr = s * NH
     nw = BLOCKS * WAVES
@@ -96,7 +151,7 @@ def stage_push(c):
                         dtype=T.i32,
                     )
                 )
-                for p in range(TP)
+                for p in range(TP if data else 0)
             ]
             ls = [
                 fx.Float32(
@@ -116,7 +171,7 @@ def stage_push(c):
                 == 0
             )
             at = cmb_pair(s, c["rank"], t, h)
-            for p in range_constexpr(TP):
+            for p in range_constexpr(TP if data else 0):
                 if lane < 32:
                     c["put_words"](
                         c["peer"]["cmb"][p], at + 2 * ln, [ws[p][0], ws[p][1]]

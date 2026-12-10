@@ -302,6 +302,7 @@ class K3MonoDecodeRunner:
     k1_w_lines = False  # ``kda.w_line_at``'s switch
     k1_wi_rt = False  # ``KdaPreBuild.wi_rt`` on every K1 build
     dcp_merge = False  # ``K2Build.dcp_merge`` on the DSA layers' narrow builds
+    dcp_uv = False  # ... with ``K2Build.dcp_uv``
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
     front_ab = MappingProxyType(
@@ -317,6 +318,7 @@ class K3MonoDecodeRunner:
         self.down_peek = _agree_env("ATOM_MONO_K2_DOWN_PEEK", group)
         self.ug_place = _agree_env("ATOM_MONO_K2_UG_PLACE", group)
         self.dcp_merge = _agree_env("ATOM_MONO_K2_DCP_MERGE", group)
+        self.dcp_uv = self.dcp_merge and _agree_env("ATOM_MONO_K2_DCP_UV", group)
         self.k1_w_ahead = _agree_k1_w_ahead(group)
         self.k1_spread = _agree_k1_spread(group)
         self.k1_w_lines = _agree_env("ATOM_MONO_K1_W_LINES", group)
@@ -636,6 +638,7 @@ class K3MonoDecodeRunner:
                 timeline=bool(self.timelines),
                 # a DSA layer's merge in its K2, up to one token group
                 dcp_merge=self.dcp_merge and p.ffn_only and rows <= dm.MAX_ROWS,
+                dcp_uv=self.dcp_uv and p.ffn_only and rows <= dm.MAX_ROWS,
                 **k2.handoffs_at(rows, self.handoffs),
                 **k2.front_at(
                     rows,
@@ -756,7 +759,8 @@ class K3MonoDecodeRunner:
         else:
             merged = ()
             if plan.ffn_only:
-                defer = self.dcp_merge and build.k2_keys[plan.layer_id].dcp_merge
+                key = build.k2_keys[plan.layer_id] if self.dcp_merge else None
+                defer = (key.dcp_merge, key.dcp_uv) if key is not None else None
                 core, prefix, merged = self._pre_o_core(
                     plan, positions, prefix, blocks, add, add2, defer
                 )
@@ -770,12 +774,13 @@ class K3MonoDecodeRunner:
         self._write_aux(plan.layer_id, out, blocks)
         return out
 
-    def _pre_o_core(self, plan, positions, prefix, blocks, add, add2, defer=False):
+    def _pre_o_core(self, plan, positions, prefix, blocks, add, add2, defer=None):
         """A full-attention layer that runs K2: the production
         attention up to ``o_proj``'s input, to be handed to K2 in place of K1's,
-        and ``()``; ``defer`` (its K2 a ``dcp_merge`` build): the attention up
-        to its DCP merge, ``core`` rows K2 fills, and ``(merge,)``, the merge's
-        inputs (``dcp_ops.defer_mailbox_merge``).
+        and ``()``; ``defer`` (its K2's ``(dcp_merge, dcp_uv)``), a merging
+        build: the attention up to its DCP merge (and W_UV), ``core`` rows K2
+        fills, and ``(merge,)``, the merge's inputs
+        (``dcp_ops.defer_mailbox_merge``).
 
         ``bind_model`` refuses a layer that closes a block, so ``before`` mixes
         the same candidates K2's MLP seam does and nothing is banked here. The
@@ -784,10 +789,10 @@ class K3MonoDecodeRunner:
         exactly as it does on a KDA layer."""
         layer, normed, prefix, _, _ = self._seam(plan, prefix, blocks, add, add2)
         merged = ()
-        if defer:
+        if defer is not None and defer[0]:
             from atom.model_ops.dcp_ops import defer_mailbox_merge
 
-            with defer_mailbox_merge() as taken:
+            with defer_mailbox_merge(uv=defer[1]) as taken:
                 core = layer.self_attn.forward_pre_o(positions, normed)
             if len(taken) != 1:
                 # the K2 build waits for partials only that merge pushes: a
@@ -970,11 +975,13 @@ def _merge_args(key: k2.K2Build, merge) -> dict:
     (``defer_mailbox_merge``'s record), else zeros."""
     if key.dcp_merge != (merge is not None):
         raise RuntimeError(f"{k2.symbol(key)}: DCP merge inputs {merge is not None}")
+    names = ("dcp_o", "dcp_lse", "dcp_gate", "dcp_gate_sb", "dcp_rows", "dcp_wv")
     if merge is None:
-        return dict.fromkeys(
-            ("dcp_o", "dcp_lse", "dcp_gate", "dcp_gate_sb", "dcp_rows"), 0
-        )
-    o, lse, rows, gate = merge
+        return dict.fromkeys(names, 0)
+    # ``dcp_uv``: the latent and W_UV, else the projected partials
+    if len(merge) != 4 + key.dcp_uv:
+        raise RuntimeError(f"{k2.symbol(key)}: a DCP merge record of {len(merge)}")
+    o, lse, rows, gate = merge[:4]
     p = torch.Tensor.data_ptr
     return {
         "dcp_o": p(o),
@@ -982,4 +989,5 @@ def _merge_args(key: k2.K2Build, merge) -> dict:
         "dcp_gate": p(gate),
         "dcp_gate_sb": gate.stride(0),
         "dcp_rows": p(rows),
+        "dcp_wv": p(merge[4]) if key.dcp_uv else 0,
     }

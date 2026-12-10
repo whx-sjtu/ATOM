@@ -91,3 +91,36 @@ def test_outside_nothing_is_deferred():
     out, lse, rows, gate = _inputs()
     got, taken = _merge(out, lse, rows, gate)
     assert got is None and taken == []
+
+
+def test_uv_records_the_latent_and_w_uv():
+    _, lse, rows, gate = _inputs()
+    lat = torch.randn(T, H, 512).to(torch.bfloat16)
+    w_v = torch.randn(H, D, 512).to(torch.bfloat16)
+    taken = []
+    with dcp_ops.defer_mailbox_merge(uv=True) as rec:
+        # a projected merge is not deferred in this mode
+        out = torch.randn(T, H, D).to(torch.bfloat16)
+        assert _merge(out, lse, rows, gate)[0] is None and rec == []
+        got = dcp_ops.defer_uv_merge(
+            lat, lse, w_v, None, GROUP, rows, None, lambda: taken.append(1) or gate
+        )
+    assert got.shape == (T, 12, D) and taken == [1]
+    ((o, l, r, g, w),) = rec
+    assert r.data_ptr() == rows.data_ptr()
+    assert o is lat and w is w_v and g is gate and torch.equal(l, lse)
+
+
+@pytest.mark.parametrize("case", ["fp8 scale", "w shape", "outside", "not uv"])
+def test_uv_declines(case):
+    _, lse, rows, gate = _inputs()
+    lat = torch.randn(T, H, 512).to(torch.bfloat16)
+    w_v = torch.randn(H, D, 256 if case == "w shape" else 512).to(torch.bfloat16)
+    scale = torch.ones(1) if case == "fp8 scale" else None
+    args = (lat, lse, w_v, scale, GROUP, rows, None, lambda: gate)
+    if case == "outside":
+        assert dcp_ops.defer_uv_merge(*args) is None
+        return
+    with dcp_ops.defer_mailbox_merge(uv=case != "not uv") as rec:
+        assert dcp_ops.defer_uv_merge(*args) is None
+    assert rec == []

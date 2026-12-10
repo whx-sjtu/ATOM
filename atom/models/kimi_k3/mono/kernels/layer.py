@@ -158,6 +158,9 @@ class K2Build:
     # .. combine them into the core rows, which o_proj waits for under its
     # weights (``dcp_merge``); the same bits as the combine's launch
     dcp_merge: bool = field(default=False, metadata={"sym": "dm"})
+    # ``dcp_merge`` with W_UV here too: the attention's latent partials and
+    # W_UV in, the PBM GEMM's launch gone (``dm.stage_uv_push``); other sums
+    dcp_uv: bool = field(default=False, metadata={"sym": "du"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
 
@@ -207,6 +210,8 @@ ABI = KernelAbi(
         "dcp_gate",
         "dcp_gate_sb",
         "dcp_rows",
+        # ``dcp_uv``: W_UV [96, 128, 512] bf16 (``dcp_o`` the latent then)
+        "dcp_wv",
     )
 )
 
@@ -407,7 +412,7 @@ def symbol(key: K2Build) -> str:
     sym = symbol_params(key)
     if key.early_paired:
         del sym["ep"]
-    for name in HANDOFFS + FRONT + ("dcp_merge",):
+    for name in HANDOFFS + FRONT + ("dcp_merge", "dcp_uv"):
         if not getattr(key, name):
             del sym[_SYM[name]]
     return kernel_symbol("k3_mono_k2", **sym)
@@ -428,6 +433,7 @@ def build(key: K2Build):
     assert key.route_parts or not key.route_fast, key
     # ``dcp_merge``: one token group, its combine on its AttnRes CTAs
     assert not key.dcp_merge or s <= dm.MAX_ROWS, key
+    assert key.dcp_merge or not key.dcp_uv, key
     # the early GEMVs stage their K slice a slab at a time; ``xl`` holds the
     # widest slab any of the three kinds asks for (one slab, i.e. the whole
     # slice, at every row count up to 8)
@@ -512,6 +518,7 @@ def build(key: K2Build):
         dcp_gate: Int64,
         dcp_gate_sb: Int32,
         dcp_rows: Int64,
+        dcp_wv: Int64,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -629,6 +636,7 @@ def build(key: K2Build):
                 "dcp_gate": dcp_gate,
                 "dcp_gate_sb": dcp_gate_sb,
                 "dcp_rows": dcp_rows,
+                "dcp_wv": dcp_wv,
             },
         }
         if const_expr(key.dcp_merge):
@@ -661,7 +669,9 @@ def build(key: K2Build):
         # load waits for every older one), then the combine on CTAs 0 ..
         if const_expr(key.dcp_merge):
             enter_stage("k2.cmb")
-            dm.stage_push(c)
+            if const_expr(key.dcp_uv):
+                dm.stage_uv_push(c)
+            dm.stage_push(c, data=not key.dcp_uv)
             if bid < dm.ctas(s):
                 dm.stage_combine(c)
         # ---- o_proj on every CTA (``o_slot``)
@@ -796,6 +806,7 @@ def build(key: K2Build):
         dcp_gate: Int64,
         dcp_gate_sb: Int32,
         dcp_rows: Int64,
+        dcp_wv: Int64,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -837,6 +848,7 @@ def build(key: K2Build):
             dcp_gate,
             dcp_gate_sb,
             dcp_rows,
+            dcp_wv,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)

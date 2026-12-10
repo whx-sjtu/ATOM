@@ -939,6 +939,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows the DCP8 LSE merge (aiter's gated mailbox combine) runs inside K2,
     # its launch gone (K2Build.dcp_merge).
     "ATOM_MONO_K2_DCP_MERGE": lambda: os.getenv("ATOM_MONO_K2_DCP_MERGE", "0") == "1",
+    # ... and its W_UV (the PBM batched GEMM) in K2 too: other sums, off until
+    # its GSM8K (K2Build.dcp_uv; only with ATOM_MONO_K2_DCP_MERGE).
+    "ATOM_MONO_K2_DCP_UV": lambda: os.getenv("ATOM_MONO_K2_DCP_UV", "0") == "1",
     # Kimi K2 front A/B within one run (debug): the K2 front switches named
     # (K2Build fields, comma-separated, e.g. "route_fast,early_dma") on at the
     # layers of every other block of 4 (4..7, 12..15, ..); their builds carry

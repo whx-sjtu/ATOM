@@ -40,6 +40,7 @@ def test_off_by_default_and_named_only_when_on(monkeypatch):
 def _stub(on):
     o = object.__new__(runner.K3MonoDecodeRunner)
     o.dcp_merge, o.debug, o.timelines, o.front_ab = on, False, {}, {}
+    o.dcp_uv = False
     o.handoffs = {n: True for n in k2.HANDOFFS}
     o.front = {}
     seam = SimpleNamespace(eps=1e-5, out_eps=1e-5)
@@ -64,7 +65,7 @@ def test_only_the_dsa_layers_narrow_builds_take_it(rows):
     off, on = _stub(False)._k2_keys(rows), _stub(True)._k2_keys(rows)
     for layer, key in on.items():
         expect = layer in DSA and rows <= dm.MAX_ROWS
-        assert key.dcp_merge == expect, (rows, layer)
+        assert key.dcp_merge == expect and not key.dcp_uv, (rows, layer)
         assert key == (
             off[layer]
             if not expect
@@ -141,10 +142,13 @@ def _compiled(key):
     return rec, r
 
 
-@pytest.mark.parametrize(("rows", "qlen"), [(8, 8), (16, 8)])
-def test_compile_serving_builds(rows, qlen, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("rows", "qlen", "uv"), [(8, 8, False), (16, 8, False), (8, 8, True)]
+)
+def test_compile_serving_builds(rows, qlen, uv, tmp_path, monkeypatch):
     """A serving build, off and on: on adds exactly the merge's hand-offs, the
-    same LDS, no spill after the runner's lean fallback (16 rows takes it)."""
+    same LDS, no spill after the runner's lean fallback (16 rows takes it, and
+    ``dcp_uv`` at 8)."""
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
@@ -159,6 +163,7 @@ def test_compile_serving_builds(rows, qlen, tmp_path, monkeypatch):
             down_peek=True,
             ug_place=True,
             dcp_merge=arm,
+            dcp_uv=arm and uv,
             **k2.handoffs_at(rows, hand),
             **front,
         )
@@ -183,7 +188,7 @@ def test_compile_serving_builds(rows, qlen, tmp_path, monkeypatch):
 def test_k2_takes_merge_inputs_exactly_when_built_for_them():
     off = k2.K2Build(tokens=8, nblocks=3)
     on = k2.K2Build(tokens=8, nblocks=3, dcp_merge=True)
-    names = ("dcp_o", "dcp_lse", "dcp_gate", "dcp_gate_sb", "dcp_rows")
+    names = ("dcp_o", "dcp_lse", "dcp_gate", "dcp_gate_sb", "dcp_rows", "dcp_wv")
     assert runner._merge_args(off, None) == dict.fromkeys(names, 0)
     o, lse = torch.zeros(8, 96, 128), torch.zeros(8, 96)
     rows = torch.zeros(8, dtype=torch.int32)
@@ -195,7 +200,13 @@ def test_k2_takes_merge_inputs_exactly_when_built_for_them():
         "dcp_gate": gate.data_ptr(),
         "dcp_gate_sb": 2048,
         "dcp_rows": rows.data_ptr(),
+        "dcp_wv": 0,
     }
+    uv = k2.K2Build(tokens=8, nblocks=3, dcp_merge=True, dcp_uv=True)
+    w_v = torch.zeros(96, 128, 512)
+    assert runner._merge_args(uv, (o, lse, rows, gate, w_v))["dcp_wv"] == w_v.data_ptr()
+    with pytest.raises(RuntimeError):
+        runner._merge_args(uv, (o, lse, rows, gate))
     assert set(names) <= set(k2.ABI.names)
     with pytest.raises(RuntimeError):
         runner._merge_args(on, None)
