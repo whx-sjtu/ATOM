@@ -43,6 +43,7 @@ from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import (
     get_forward_context,
+    side_stream,
 )
 
 logger = logging.getLogger("atom")
@@ -314,6 +315,7 @@ class IndexerHook:
         self._buffers = None
         self._tag0 = 0
         self._launcher = None
+        self._side = envs.ATOM_MONO_INDEXER_SIDE_STREAM
         for layer_id, module in self._modules.items():
             module.__dict__[_HOOKED] = (self, layer_id)
             module.forward = _routed_forward(module)
@@ -363,8 +365,20 @@ class IndexerHook:
         args = launch_args(
             module, qr, positions, k, weights, *self._buffers, self._tag0 + layer_id
         )
-        if args is not None:
+        if args is None:
+            return
+        if not self._side:
             _run_compiled(self._launcher, *args, torch.cuda.current_stream())
+            return
+        # ATOM_MONO_INDEXER_SIDE_STREAM: beside the layer's q_b GEMM, in a
+        # recorded forward. Stream-only gates (events): the launch follows all
+        # work queued so far, and the sparse MLA waits on `index_exchange_done`
+        # before the qtail reads the indptr; the caller keeps the operands.
+        with side_stream(module.exchange_stream) as (issuing, joining):
+            _run_compiled(self._launcher, *args, issuing)
+            if joining is not None:
+                md = get_forward_context().attn_metadata
+                md.index_exchange_done = issuing.record_event()
 
 
 def launch_serves(module) -> bool:

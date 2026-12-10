@@ -935,6 +935,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Kimi K2 front, the same sums, off until its A/B: past one token group the
     # early GEMVs' x staged by LDS DMA (three units in flight, no registers).
     "ATOM_MONO_K2_EARLY_DMA": lambda: os.getenv("ATOM_MONO_K2_EARLY_DMA", "0") == "1",
+    # Mono DSA indexer at decode, the same launch and bytes, off until its A/B:
+    # on the model's alt stream beside its layer's q_b GEMM; the sparse MLA
+    # waits on it (an event, no spin) before its first read of the picks.
+    "ATOM_MONO_INDEXER_SIDE_STREAM": lambda: (
+        os.getenv("ATOM_MONO_INDEXER_SIDE_STREAM", "0") == "1"
+    ),
     # Kimi K2 front A/B within one run (debug): the K2 front switches named
     # (K2Build fields, comma-separated, e.g. "route_fast,early_dma") on at the
     # layers of every other block of 4 (4..7, 12..15, ..); their builds carry

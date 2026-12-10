@@ -62,6 +62,52 @@ def test_the_hook_serves_a_step_with_the_launcher_and_otherwise_the_own_forward(
     assert modules[9].calls == ["q"]
 
 
+class _Stream:
+    def __init__(self, name):
+        self.name, self.waited = name, []
+
+    def wait_stream(self, other):
+        self.waited.append(other)
+
+    def record_event(self):
+        return ("event", self.name)
+
+
+@pytest.mark.parametrize("switch,in_graph", [(0, 1), (1, 0), (1, 1)])
+def test_the_side_stream_switch_forks_only_in_a_recorded_forward(
+    monkeypatch, switch, in_graph
+):
+    """ATOM_MONO_INDEXER_SIDE_STREAM: in a recorded forward the launch goes on
+    the indexer's alt stream after it waits on the main one, and leaves the
+    event the sparse MLA joins; off (or eager) it is the launch it was."""
+    from contextlib import nullcontext
+
+    from atom.utils import forward_context
+
+    main, alt = _Stream("main"), _Stream("alt")
+    md = SimpleNamespace(index_exchange_done=None)
+    ctx = SimpleNamespace(
+        in_hipgraph=bool(in_graph), main_stream=main, attn_metadata=md
+    )
+    for mod in (forward_context, bind):
+        monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setenv("ATOM_MONO_INDEXER_SIDE_STREAM", str(switch))
+    modules = {4: _Indexer()}
+    modules[4].exchange_stream = alt
+    hook, launched = _hook(monkeypatch, modules)
+    with hook.serving("launcher"):
+        hook.dispatch(4, modules[4], "h", "q", None, "p", "k", "w")
+    [(_, args)] = launched
+    if not switch:  # torch.cuda.current_stream(), stubbed to None by _hook
+        assert args[-1] is None and md.index_exchange_done is None and not alt.waited
+    elif not in_graph:
+        assert args[-1] is main and md.index_exchange_done is None and not alt.waited
+    else:
+        assert args[-1] is alt and alt.waited == [main]
+        assert md.index_exchange_done == ("event", "alt")
+
+
 def test_launch_serves_a_hooked_indexer_only_inside_a_served_step(monkeypatch):
     """ATOM_FUSB_SKIP_WQB's question: a step the launch projects q itself."""
     modules, other = {4: _Indexer()}, _Indexer()

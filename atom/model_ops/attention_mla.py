@@ -4220,6 +4220,11 @@ class MLAAttention(nn.Module):
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep
                 )
+            # ATOM_MONO_INDEXER_SIDE_STREAM: a decode's indexer ran beside
+            # q_proj; join before the qtail's plan patch reads its indptr.
+            if not context.is_prefill and attn_metadata.index_exchange_done is not None:
+                attn_metadata.index_exchange_done.wait()
+                attn_metadata.index_exchange_done = None
 
             # ---- Prefill Context Parallel --------------------------------
             # q is this rank's 1/pcp queries, so q_out is naturally 1/pcp. But
