@@ -228,10 +228,10 @@ def stage_combine(c):
         )
     )
     own = c["peer"]["cmb_own"]
-    specs = [(own, cmb_pair(s, src, t, h) + LSE_AT, 1) for src in range(TP)] + [
-        (own, cmb_pair(s, src, t, h) + 2 * ln, 2) for src in range(TP)
-    ]
-    got = c["poll"](specs, len(specs))
+    # the LSE pairs first (one address a wave: the wait reads 8 lines, not
+    # every lane's rows), then the rows, landed by then but for a straggler
+    got = c["poll"]([(own, cmb_pair(s, src, t, h) + LSE_AT, 1) for src in range(TP)])
+    got += c["poll"]([(own, cmb_pair(s, src, t, h) + 2 * ln, 2) for src in range(TP)])
     ninf = fx.Float32(float("-inf"))
     lses = []
     for src in range_constexpr(TP):
