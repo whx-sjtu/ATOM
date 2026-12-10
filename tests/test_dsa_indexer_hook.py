@@ -108,6 +108,51 @@ def test_the_side_stream_switch_forks_only_in_a_recorded_forward(
         assert md.index_exchange_done == ("event", "alt")
 
 
+def _beside(monkeypatch, switch=2, rows=8, x_scale=None):
+    """``q_proj_beside_indexer`` with aiter's M <= 16 band row and its kernel
+    builder / launcher recorded instead of compiled."""
+    import sys
+    import types
+
+    built, launched = [], []
+    row = {"block_m": 16, "block_n": 96, "m_waves": 1, "n_waves": 2, "k_stagger": 3}
+    band = types.ModuleType("band")
+    band.band_stream_config = lambda m, n, k: dict(row) if m <= 16 else None
+    kern = types.ModuleType("kern")
+    kern.build_band_stream = lambda *a: built.append(a) or "exe"
+    shim = types.ModuleType("shim")
+    shim.ptr_arg = lambda t, dtype: t
+    for name, mod in (
+        ("aiter.ops.flydsl.gemm_a16w16_band", band),
+        ("aiter.ops.flydsl.kernels.gemm_a16w16_band_gfx950", kern),
+        ("aiter.ops.flydsl.kernels.tensor_shim", shim),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(bind, "_run_compiled", lambda *a: launched.append(a))
+    monkeypatch.setattr(bind.torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setenv("ATOM_MONO_INDEXER_SIDE_STREAM", str(switch))
+    w = torch.zeros(18432, 1536, dtype=torch.bfloat16)
+    x = torch.zeros(rows, 1536, dtype=torch.bfloat16)
+    return bind.q_proj_beside_indexer(x, w, x_scale), built, launched, x, w
+
+
+@pytest.mark.parametrize("rows,stages", [(8, 3), (16, 2)])
+def test_q_b_beside_the_side_indexer_takes_fewer_lds_stages(monkeypatch, rows, stages):
+    out, built, launched, x, w = _beside(monkeypatch, rows=rows)
+    assert built == [(rows, 18432, 1536, 16, 96, stages, 1, 2, 3, 0, False)]
+    [(exe, o, a, b, _)] = launched
+    assert exe == "exe" and o is out and a is x and b is w
+    assert out.shape == (rows, 18432) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    "kw", [{"switch": 1}, {"switch": 0}, {"rows": 32}, {"x_scale": torch.ones(1)}]
+)
+def test_any_other_q_b_keeps_its_own_gemm(monkeypatch, kw):
+    out, built, launched, *_ = _beside(monkeypatch, **kw)
+    assert out is None and not built and not launched
+
+
 def test_launch_serves_a_hooked_indexer_only_inside_a_served_step(monkeypatch):
     """ATOM_FUSB_SKIP_WQB's question: a step the launch projects q itself."""
     modules, other = {4: _Indexer()}, _Indexer()

@@ -381,6 +381,46 @@ class IndexerHook:
                 md.index_exchange_done = issuing.record_event()
 
 
+def q_proj_beside_indexer(x, w, x_scale) -> torch.Tensor | None:
+    """``x @ w.T`` (a DSA layer's q_b) while its indexer launch runs on the side
+    stream under ATOM_MONO_INDEXER_SIDE_STREAM=2, else None: the tuned band
+    GEMM (its tile, waves and K stagger: the same K order, the same bytes) with
+    3 / 2 LDS stages instead of 5, so its CTA fits on a CU beside the indexer's
+    (gfx950 160 KB: band 118,784 B at 5 stages, 73,728 / 51,200 B at 3 / 2;
+    indexer 69,416 B at 8 rows, 94,320 B at 16)."""
+    if envs.ATOM_MONO_INDEXER_SIDE_STREAM != 2 or x_scale is not None:
+        return None
+    from aiter.ops.flydsl.gemm_a16w16_band import band_stream_config
+
+    m, k = x.shape
+    cfg = band_stream_config(m, w.shape[0], k)
+    if (
+        cfg is None
+        or cfg["block_m"] != 16
+        or x.dtype != torch.bfloat16
+        or w.dtype != torch.bfloat16
+        or not (x.is_contiguous() and w.is_contiguous())
+        or x.data_ptr() % 16
+        or w.data_ptr() % 16
+    ):
+        return None
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels.gemm_a16w16_band_gfx950 import build_band_stream
+    from aiter.ops.flydsl.kernels.tensor_shim import ptr_arg
+
+    out = x.new_empty(m, w.shape[0])
+    stages = 3 if m <= 8 else 2
+    exe = build_band_stream(m, w.shape[0], k, 16, cfg["block_n"], stages,
+                            cfg["m_waves"], cfg["n_waves"], cfg["k_stagger"], 0,
+                            False)  # fmt: skip
+    if not hasattr(exe, "_cf"):  # its first launch compiles it
+        logger.info("q_b beside the side-stream indexer: %d rows, %d stages", m, stages)
+    bf16 = fx.BFloat16
+    stream = fx.Stream(torch.cuda.current_stream())
+    _run_compiled(exe, ptr_arg(out, bf16), ptr_arg(x, bf16), ptr_arg(w, bf16), stream)
+    return out
+
+
 def launch_serves(module) -> bool:
     """Whether ``module``'s indexer runs the mono launch this step, which
     projects ``qr`` itself and never reads a ``projected_q``."""

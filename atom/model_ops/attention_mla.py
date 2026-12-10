@@ -2237,7 +2237,17 @@ class MLAAttention(nn.Module):
             )
         else:
             n_heads_out = self.qrep_num_heads if self.qrep_enabled else self.num_heads
-            q = self.q_proj(x, x_scale).view(-1, n_heads_out, self.qk_head_dim)
+            q, fwd = None, get_forward_context()
+            if (
+                not fwd.context.is_prefill
+                and fwd.attn_metadata.index_exchange_done is not None
+            ):
+                from atom.mono.dsa_indexer.bind import q_proj_beside_indexer
+
+                q = q_proj_beside_indexer(x, self.q_proj.weight, x_scale)
+            if q is None:
+                q = self.q_proj(x, x_scale)
+            q = q.view(-1, n_heads_out, self.qk_head_dim)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         if not k_up_proj:
             return q_nope, q_pe
