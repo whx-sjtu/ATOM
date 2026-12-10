@@ -181,6 +181,9 @@ def _markov_walk_kernel(
     m_tile = tl.arange(0, BLOCK_TILE)[None, None, :]
     t_mask = m_tile < num_tiles
     live = (m_row < num_rows) & (m_rank < NR) & t_mask
+    m_row_c = tl.minimum(m_row, num_rows - 1)
+    m_rank_c = tl.minimum(m_rank, NR - 1)
+    m_tile_c = tl.minimum(m_tile, num_tiles - 1)
     # Raw addresses: off a pointer argument Triton 3.8 makes workspace reads
     # buffer loads and drops `volatile`.
     ws_ptr = tl.load(peers_ptr + tp_rank).to(tl.pointer_type(tl.int64))
@@ -280,13 +283,19 @@ def _markov_walk_kernel(
         # 3. every rank's every tile (polls are atomics: a compiler may not
         # hoist or cache them), each rank's stage 2, `_argmax_gather_kernel`'s
         # pick over the ranks
+        # Unmasked, the lanes past the mailbox re-reading a live slot: a masked
+        # atomic is a divergent branch, and with the cross-warp sum below the
+        # loop became irreducible and a wave never met its barrier (run 6).
         slots = (
-            ws_ptr + MBOX + ((par * NR + m_rank) * BLOCK_TILE + m_tile) * MAXR + m_row
+            ws_ptr
+            + MBOX
+            + ((par * NR + m_rank_c) * BLOCK_TILE + m_tile_c) * MAXR
+            + m_row_c
         )
         none = tl.zeros([ROWS, NR_P2, BLOCK_TILE], dtype=tl.int64)
-        words = tl.atomic_add(slots, none, mask=live, sem="relaxed", scope="sys")
+        words = tl.atomic_add(slots, none, sem="relaxed", scope="sys")
         while tl.sum((live & (((words >> 18) & 16383) != tag)).to(tl.int32)) > 0:
-            words = tl.atomic_add(slots, none, mask=live, sem="relaxed", scope="sys")
+            words = tl.atomic_add(slots, none, sem="relaxed", scope="sys")
         if TRACE:  # noqa: SIM102 -- a constexpr test, then a runtime one
             if tile == 0:
                 tl.store(trace_ptr + k * 4 + 1, _now(tile))
