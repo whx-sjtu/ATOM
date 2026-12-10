@@ -78,6 +78,11 @@ from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_argmax_tp,
     markov_weights_unsupported,
 )
+from atom.model_ops.dspark_markov_walk import (
+    make_walk_workspace,
+    markov_walk_tp,
+    walk_applies,
+)
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import (
     ColumnParallelLinear,
@@ -619,6 +624,20 @@ class KimiK3DSparkShardedHead:
         tp_group = get_tp_group()
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
+        ws = self._markov_walk_workspace(base_logits.shape[-1])
+        if ws is not None and walk_applies(
+            base_logits, out_ids, head.vocab_start_idx, ws
+        ):
+            markov_walk_tp(
+                base_logits,
+                anchor_ids,
+                out_ids,
+                markov.markov_w1.weight,
+                markov.markov_w2.weight,
+                head.vocab_start_idx,
+                ws,
+            )
+            return out_ids[:, 1:]
         out_ids[:, 0] = anchor_ids
         for k in range(num_draft):
             dspark_markov_argmax_tp(
@@ -632,6 +651,19 @@ class KimiK3DSparkShardedHead:
                 use_custom=use_custom,
             )
         return out_ids[:, 1:]
+
+    def _markov_walk_workspace(self, vocab_shard: int):
+        """``ATOM_DSPARK_MARKOV_WALK``'s workspace (`dspark_markov_walk`), made
+        on the first block outside a capture (collective: every rank's first
+        block is the same warmup), or None: off, or it could not be made."""
+        ws = self.__dict__.get("_markov_walk_ws", False)
+        if ws is False:
+            on = envs.ATOM_DSPARK_MARKOV_WALK
+            if not (on and torch.cuda.is_current_stream_capturing()):
+                ws = self._markov_walk_ws = (
+                    make_walk_workspace(get_tp_group(), vocab_shard) if on else None
+                )
+        return ws or None
 
 
 class KimiK3DSpark(KimiK3DSparkShardedHead, DSparkDraftModel):

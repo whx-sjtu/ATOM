@@ -1146,6 +1146,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fused Markov op above. On by default; 0 gathers the whole logits.
     # Read at draft construction.
     "ATOM_DSPARK_SHARDED_MARKOV": lambda: _flag_env("ATOM_DSPARK_SHARDED_MARKOV", "1"),
+    # That greedy block's T positions in one persistent launch instead of four
+    # launches a position (stage 1, stage 2, all-gather, pick): the ranks'
+    # (max, id) cross through peer memory inside the kernel. The same ids
+    # (`dspark_markov_walk`). Off by default; read at the first draft block.
+    "ATOM_DSPARK_MARKOV_WALK": lambda: _flag_env("ATOM_DSPARK_MARKOV_WALK"),
     # DSA MTP verify: skip the step's dense persistent MLA plan when no layer
     # decodes off it (no dense MLA layer in the target or a non-block drafter).
     # On by default; 0 always builds it.
