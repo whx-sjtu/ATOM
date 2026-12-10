@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""K2's front switches (``layer.FRONT``, on by default but ``group0_first``):
+"""K2's front switches (``layer.FRONT``, on by default but ``group0_first`` and
+the two of test_kimi_k3_mono_k2_mono_front.py):
 the router's and latent's x staged further ahead (``early_ahead``), two latent
 passes a poll (``latq_batch``), the shared gate/up's x staged after theirs
 (``early_yield``), the router's and latent's group 0 sent before the other
@@ -33,8 +34,14 @@ SYMS = {
     "latq_batch": "lb",
     "early_yield": "ey",
     "group0_first": "gf",
+    "route_fast": "rf",
+    "early_dma": "ed",
 }
-OFF_BY_DEFAULT = {"ATOM_MONO_K2_GROUP0_FIRST"}
+OFF_BY_DEFAULT = {
+    "ATOM_MONO_K2_GROUP0_FIRST",
+    "ATOM_MONO_K2_ROUTE_FAST",
+    "ATOM_MONO_K2_EARLY_DMA",
+}
 
 
 @pytest.mark.parametrize("name", sorted(SWITCHES))
@@ -73,6 +80,8 @@ def test_keys_take_a_switch_where_it_changes_the_code(rows):
     assert key.latq_batch == (moe.latq_passes(rows) > 1)
     assert key.early_yield == (10 <= rows <= 16)
     assert key.group0_first == (17 <= rows <= 48)
+    assert key.route_fast == (rows <= 15)
+    assert key.early_dma == (rows > 16)
     assert k2.yield_pays(rows) == (
         groups(rows) == 1 and len(gemv.slabs(moe.HIDDEN, rows)) > 1
     )
@@ -137,15 +146,17 @@ def test_compile_keeps_the_front_and_resources(rows, tmp_path, monkeypatch):
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
     base = {"batch_polls": True, "route_parts": True, "ln_sq": True}
+    # the mono-front switches: test_kimi_k3_mono_k2_mono_front.py
+    front = k2.FRONT[: k2.FRONT.index("route_fast")]
     arms = {
         "off": {},
-        **{n: {n: True} for n in k2.FRONT},
-        "all": dict.fromkeys(k2.FRONT, True),
+        **{n: {n: True} for n in front},
+        "all": dict.fromkeys(front, True),
     }
     seen = {}
     for arm, on in arms.items():
-        front = {**k2.front_at(rows, on), "early_yield": bool(on.get("early_yield"))}
-        key = k2.K2Build(tokens=rows, nblocks=4, qlen=5, **base, **front)
+        at = {**k2.front_at(rows, on), "early_yield": bool(on.get("early_yield"))}
+        key = k2.K2Build(tokens=rows, nblocks=4, qlen=5, **base, **at)
         launcher = k2.build(key)
         rec = trace(launcher, k2.ABI)
         assert not rec.unnamed

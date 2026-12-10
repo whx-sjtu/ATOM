@@ -16,10 +16,19 @@ inside a chunk is a permutation both operands share, so the dot is unchanged.
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from atom.mono.device.ops import CM_DEV, CM_NT, mfma_bf16, rsrc, traced, xshfl
+from atom.mono.device.ops import (
+    CM_DEV,
+    CM_NT,
+    mfma_bf16,
+    rsrc,
+    traced,
+    uniform,
+    xshfl,
+)
 from atom.mono.plan.execution import THREADS, WAVES
 
 ROWS = 16
@@ -276,6 +285,88 @@ def staged_units(n, ahead, bufs, load, store, compute):
         if const_expr(u + 1 < n):
             store(u + 1, pending.pop(u + 1), bufs[(u + 1) % 2])
             gpu.barrier()
+
+
+# ``rows_dma``: a wave instruction moves 512 columns of a row (64 lanes x 16 B)
+DMA_COLS = 512
+
+
+def dma_x4(r, voff, base, imm, cpol):
+    """One ``buffer_load_dwordx4 ... lds``: lane l's 16 B at byte ``voff`` of
+    buffer ``r`` -> LDS byte ``base`` + ``imm`` + 16 l (``base`` wave-uniform,
+    ``imm`` a compile-time offset, so a unit's instructions share one SGPR).
+    Inline asm, opaque to the compiler, which therefore neither counts it in
+    its own vmcnt waits nor sees the LDS write (as the intrinsic it would wait
+    vmcnt(0) before every LDS read of the kernel): the caller waits for it
+    (``dma_wait``) and barriers before the rows are read. A SALU write of M0
+    takes a wait state before an LDS-DMA load reads it (CDNA3 ISA, required
+    NOPs): the ``s_nop 0``, which the hazard recognizer cannot add inside asm."""
+    m0 = "s_mov_b32 m0, $0" if imm == 0 else f"s_add_u32 m0, $0, {imm}"
+    llvm.InlineAsmOp(
+        None,
+        [fx.Int32(base).ir_value(), fx.Int32(voff).ir_value(), r],
+        m0 + "\n\ts_nop 0\n\tbuffer_load_dwordx4 $1, $2, 0 offen" + cpol + " lds",
+        "s,v,s,~{m0},~{scc}",
+        has_side_effects=True,
+    )
+
+
+def dma_wait(younger):
+    """Until at most ``younger`` vector memory instructions of this wave are
+    outstanding: every ``dma_x4`` issued before the last ``younger`` landed
+    (in-order counter; anything issued later only makes it wait longer)."""
+    llvm.InlineAsmOp(None, [], f"s_waitcnt vmcnt({younger})", "", has_side_effects=True)
+
+
+def dma_count(rows, k):
+    """``rows_dma``'s instructions a wave (every wave the same)."""
+    return -(-rows * dma_halves(k) // WAVES)
+
+
+def dma_halves(k):
+    """``rows_dma``'s 512-column instructions a row of k (<= ``KGROUP``) columns."""
+    return -(-k // DMA_COLS)
+
+
+def dma_base(wave, lds, xrow, halves):
+    """A wave's LDS byte address of its first ``rows_dma`` instruction into
+    the rows (``xrow`` bf16 apart) at byte ``lds``, rows of ``halves``."""
+    return uniform(lds + ((wave // halves) * xrow + (wave % halves) * DMA_COLS) * 2)
+
+
+def rows_dma(lane, wave, r, rows, k, ldk, row0, k0, base, imm, xrow, cpol):
+    """Columns k0 .. k0 + k (k <= ``KGROUP``) of bf16 rows row0 .. row0 + rows
+    - 1 (``ldk`` a row, buffer ``r``) -> LDS rows 0 .. of ``xrow`` bf16 at byte
+    ``base`` (``dma_base``, the same ``halves``) + ``imm``, laid out as
+    ``rows_store`` lays them: instruction j = wave + WAVES it moves (row j /
+    halves, 512-column half j % halves), ``dma_count`` of them a wave. An LDS
+    row past ``rows`` takes a copy of the last row and a lane past k column k
+    - 8 again (its column past k): neither is read (``mfmas_unit`` clamps the
+    token row and multiplies a chunk past K as 0)."""
+    halves = dma_halves(k)
+    step = (WAVES // halves) * xrow * 2
+    for it in range(dma_count(rows, k)):
+        j = wave + WAVES * it
+        t = fx.min(j // halves, rows - 1)
+        col = fx.min((j % halves) * DMA_COLS + lane * 8, k - 8)
+        dma_x4(r, ((row0 + t) * ldk + k0 + col) * 2, base, imm + it * step, cpol)
+
+
+def staged_units_dma(n, depth, bufs, issue, counts, compute):
+    """``staged_units`` with the rows moved by LDS DMA (``rows_dma``): units
+    u .. u + depth - 1 in flight, each in its own of the depth + 1 buffers
+    (``bufs``: (LDS pointer, byte offset) pairs), no registers held. Before
+    unit u: this wave's DMAs up to unit u's (``counts`` a unit), a barrier
+    (every wave's landed; every wave past unit u - 1's reads), then unit u +
+    depth issued into unit u - 1's buffer, then ``compute(u, buf)``."""
+    for u in range(min(depth, n)):
+        issue(u, bufs[u % len(bufs)][1])
+    for u in range_constexpr(n):
+        dma_wait(sum(counts[u + 1 : min(n, u + depth)]))
+        gpu.barrier()
+        if const_expr(u + depth < n):
+            issue(u + depth, bufs[(u + depth) % len(bufs)][1])
+        compute(u, bufs[u % len(bufs)][0])
 
 
 def dev_rows_to_lds(tid, src, k, s, xl, xrow):

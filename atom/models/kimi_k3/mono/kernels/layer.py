@@ -81,8 +81,10 @@ E0_PAST = 3 * NA
 # timeline points: 0 start, 1 o_proj done / AR reduced, 2 early done / slice,
 # 3 ug, 4 down/sdown, 5 lnorm, 6 up, 7 reduce, 8 gate, 9 mix (x published),
 # 10 route, 11 route table, 12 latent quant, 13 route starts
-TL_POINTS = 18  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down done,
-# 17 the latent's first block polled
+TL_POINTS = 21  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down done,
+# 17 the latent's first block polled; the early GEMVs: 18 x polled (the first
+# XRDY), 19 group 0 multiplied (every unit but ``group0_first``'s), 20
+# ``group0_first``'s other groups' x polled
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
 assert E0_PAST + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0_PAST - O0
@@ -142,6 +144,13 @@ class K2Build:
     # sent once group 0's x is out, the other groups' after theirs
     # (``k2b.early_compute``); at three groups their CTAs from ``E0_PAST``
     group0_first: bool = field(default=False, metadata={"sym": "gf"})
+    # up to ``LATQ_FIRST_ROWS``, where the route is the later of the two
+    # chains, its select on every wave (``k2b.stage_route_fast``;
+    # ``route_parts`` builds)
+    route_fast: bool = field(default=False, metadata={"sym": "rf"})
+    # past one token group, the early GEMVs' x staged by LDS DMA, k2b.DMA_DEPTH
+    # units in flight and no registers (``gemv.staged_units_dma``)
+    early_dma: bool = field(default=False, metadata={"sym": "ed"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
 
@@ -198,7 +207,14 @@ def handoffs_at(rows: int, on) -> dict:
     return {**on, "latq_first": bool(on.get("latq_first")) and rows <= LATQ_FIRST_ROWS}
 
 
-FRONT = ("early_ahead", "latq_batch", "early_yield", "group0_first")
+FRONT = (
+    "early_ahead",
+    "latq_batch",
+    "early_yield",
+    "group0_first",
+    "route_fast",
+    "early_dma",
+)
 # ``early_ahead``'s depth when its switch is on (``front_at``)
 EARLY_AHEAD = 3
 
@@ -216,12 +232,15 @@ def front_at(rows: int, on) -> dict:
     only where it changes the code (staging past one token group, two latent
     passes or more) or, ``early_yield``, where it pays (``yield_pays``);
     ``group0_first`` at two or three groups (at four the AttnRes CTAs reach
-    the router's and latent's)."""
+    the router's and latent's); ``route_fast`` up to ``LATQ_FIRST_ROWS``;
+    ``early_dma`` past one token group."""
     return {
         "early_ahead": EARLY_AHEAD if on.get("early_ahead") and groups(rows) > 1 else 0,
         "latq_batch": bool(on.get("latq_batch")) and k2b.latq_passes(rows) > 1,
         "early_yield": bool(on.get("early_yield")) and yield_pays(rows),
         "group0_first": bool(on.get("group0_first")) and 2 <= groups(rows) <= 3,
+        "route_fast": bool(on.get("route_fast")) and rows <= LATQ_FIRST_ROWS,
+        "early_dma": bool(on.get("early_dma")) and groups(rows) > 1,
     }
 
 
@@ -372,6 +391,8 @@ def build(key: K2Build):
     G, sg = groups(s), min(s, TG)
     # every group's XRDY flags polled at once (``early_compute``)
     assert s >= 1 and NA * G <= THREADS
+    # ``route_fast`` adds the parts' logits (RLOGP) itself
+    assert key.route_parts or not key.route_fast, key
     # the early GEMVs stage their K slice a slab at a time; ``xl`` holds the
     # widest slab any of the three kinds asks for (one slab, i.e. the whole
     # slice, at every row count up to 8)
@@ -387,9 +408,13 @@ def build(key: K2Build):
     e0 = early_cta0(key)
     stage_lnorm = k2b.stage_lnorm_batched if batched_ln else k2b.stage_lnorm
 
+    xl_words = sg * (xcols + gemv.LDS_PAD) // 2
+    if key.early_dma:
+        xl_words = max(xl_words, k2b.dma_words())
+
     @fx.struct
     class EarlyLds:
-        xl: fx.Array[fx.Int32, sg * (xcols + gemv.LDS_PAD) // 2, 16]
+        xl: fx.Array[fx.Int32, xl_words, 16]
 
     @fx.struct
     class AttnLds:
@@ -499,6 +524,8 @@ def build(key: K2Build):
             "latq_batch": key.latq_batch,
             "early_yield": key.early_yield,
             "group0_first": key.group0_first,
+            "route_fast": key.route_fast,
+            "early_dma": key.early_dma,
             "put": mb.put,
             "put_bf": mb.put_bf,
             "put_words": mb.put_words,

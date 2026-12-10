@@ -929,6 +929,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # x is waited for.
     "ATOM_MONO_K2_GROUP0_FIRST": lambda: os.getenv("ATOM_MONO_K2_GROUP0_FIRST", "0")
     == "1",
+    # Kimi K2 front, the same picks and weights, off until its A/B: up to 15
+    # rows the route's select on every wave (route_parts builds).
+    "ATOM_MONO_K2_ROUTE_FAST": lambda: os.getenv("ATOM_MONO_K2_ROUTE_FAST", "0") == "1",
+    # Kimi K2 front, the same sums, off until its A/B: past one token group the
+    # early GEMVs' x staged by LDS DMA (three units in flight, no registers).
+    "ATOM_MONO_K2_EARLY_DMA": lambda: os.getenv("ATOM_MONO_K2_EARLY_DMA", "0") == "1",
+    # Kimi K2 front A/B within one run (debug): the K2 front switches named
+    # (K2Build fields, comma-separated, e.g. "route_fast,early_dma") on at the
+    # layers of every other block of 4 (4..7, 12..15, ..); their builds carry
+    # their own kernel symbols.
+    "ATOM_MONO_K2_FRONT_AB": lambda: os.getenv("ATOM_MONO_K2_FRONT_AB", ""),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
