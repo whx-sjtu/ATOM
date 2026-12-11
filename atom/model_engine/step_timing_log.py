@@ -106,3 +106,48 @@ class StepTimingLog:
         if t1 >= self._next_flush:
             self._f.flush()
             self._next_flush = t1 + FLUSH_S
+
+
+class PrefillProfileWindows:
+    """ATOM_PROFILE_SMALL_PREFILL's trigger (`envs.py`): a few torch-profiler
+    windows of a served run, each around one small prefill forward. Opened by
+    the engine core between steps, so every TP rank starts and stops at the
+    same step boundary."""
+
+    GAP_S = 60.0
+
+    def __init__(self, spec: str):
+        after_s, max_tok, count, tail = spec.split(":")
+        self.after_s, self.max_tok = float(after_s), int(max_tok)
+        self.left, self.tail = int(count), int(tail)
+        self.t_first = None  # first forward
+        self.t_next = 0.0  # earliest next window
+        self.steps_left = -1  # >= 0 while a window is open
+
+    @classmethod
+    def from_env(cls, dp_rank: int) -> PrefillProfileWindows | None:
+        spec = envs.ATOM_PROFILE_SMALL_PREFILL
+        if not spec or dp_rank != 0 or envs.ATOM_TORCH_PROFILER_DIR is None:
+            return None
+        return cls(spec)
+
+    def before_forward(self, batch, runner_mgr) -> None:
+        now = time.monotonic()
+        if self.t_first is None:
+            self.t_first = now
+        if self.steps_left >= 0 or self.left <= 0 or now < self.t_next:
+            return
+        tok = batch.total_tokens_num_prefill
+        if now - self.t_first < self.after_s or not 0 < tok <= self.max_tok:
+            return
+        runner_mgr.call_func("start_profiler", wait_out=True)
+        self.steps_left = self.tail
+        self.left -= 1
+
+    def after_step(self, runner_mgr) -> None:
+        if self.steps_left < 0:
+            return
+        if self.steps_left == 0:
+            runner_mgr.call_func("stop_profiler", wait_out=True)
+            self.t_next = time.monotonic() + self.GAP_S
+        self.steps_left -= 1

@@ -2082,6 +2082,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_STEP_TIMING_LOG", "0").lower() in ("1", "true")
     ),
     "ATOM_STEP_TIMING_PATH": lambda: _optional_path_env("ATOM_STEP_TIMING_PATH"),
+    # "after_s:max_tok:count:tail" (unset: off): torch-profile `count` short
+    # windows of a served run, each opened right before a prefill forward of
+    # 1..max_tok new tokens (decode rows may ride along) at least
+    # after_s past the first forward and 60 s past the last window, closed
+    # `tail` steps later. Needs ATOM_TORCH_PROFILER_DIR; see step_timing_log.py.
+    "ATOM_PROFILE_SMALL_PREFILL": lambda: os.getenv("ATOM_PROFILE_SMALL_PREFILL", ""),
     # While a chunked prefill is in progress, leave up to this many tokens of
     # the step budget to waiting requests (as many as the head of `waiting`
     # would compute), so they are admitted beside the long prefill instead of

@@ -35,7 +35,7 @@ from atom.model_engine.sequence import (
     new_block_table,
 )
 from atom.model_engine.state_runtime import StateRuntime
-from atom.model_engine.step_timing_log import StepTimingLog
+from atom.model_engine.step_timing_log import PrefillProfileWindows, StepTimingLog
 from atom.observability import tracing
 from atom.structured_output import is_structured
 from atom.utils import (
@@ -97,6 +97,8 @@ class EngineCore:
     _report_backlog = False
     # ATOM_STEP_TIMING_LOG's writer (`step_timing_log.py`); None when off.
     _step_log: StepTimingLog | None = None
+    # ATOM_PROFILE_SMALL_PREFILL's windows; None when off.
+    _prof_windows: PrefillProfileWindows | None = None
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -265,6 +267,9 @@ class EngineCore:
                 self._init_prefill_delayer(config)
 
         self._step_log = StepTimingLog.from_env(
+            config.parallel_config.data_parallel_rank
+        )
+        self._prof_windows = PrefillProfileWindows.from_env(
             config.parallel_config.data_parallel_rank
         )
         self._dynamic_chunking_enabled = config.enable_dynamic_chunking
@@ -671,6 +676,8 @@ class EngineCore:
             self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            if self._prof_windows is not None:
+                self._prof_windows.before_forward(scheduled_batch, self.runner_mgr)
             if step_log is not None:
                 t_fwd = time.monotonic()
             fwd_out = self.runner_mgr.call_func(
@@ -701,6 +708,8 @@ class EngineCore:
         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
         if step_log is not None:
             step_log.record(t_step, t_fwd, t_fwd_end, scheduled_batch)
+        if self._prof_windows is not None:
+            self._prof_windows.after_step(self.runner_mgr)
         return True
 
     def _wait_for_kv_progress(self) -> None:
