@@ -1225,6 +1225,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_VERIFY_ONE_BROADCAST": lambda: _flag_env(
         "ATOM_SPEC_VERIFY_ONE_BROADCAST", "1"
     ),
+    # MTP verify of a temperature-only step (exact match or synthetic
+    # acceptance, no top-k / top-p, constraints, ratio verify or PCP / SP) in
+    # two Triton launches instead of ~15 (`fused_verify`): every row's pick
+    # with Philox Gumbel noise keyed by the step, row and token, so every TP
+    # rank draws rank 0's ids and the broadcast goes. Greedy rows pick the same
+    # ids; sampled rows draw other noise from the same distribution. Read at
+    # runner construction. Off by default.
+    "ATOM_SPEC_FUSED_VERIFY": lambda: _flag_env("ATOM_SPEC_FUSED_VERIFY", "0"),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,

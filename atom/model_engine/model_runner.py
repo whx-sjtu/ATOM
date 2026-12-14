@@ -126,7 +126,12 @@ from atom.model_ops.eplb import (
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
-from atom.model_ops.rejection_sampler import RELAXED_TOP_N, RejectionSampler
+from atom.model_ops.fused_verify import FusedVerify
+from atom.model_ops.rejection_sampler import (
+    RELAXED_TOP_N,
+    RejectionSampler,
+    _get_synthetic_cond_rates,
+)
 from atom.model_ops.required_channel import DeviceChannel
 from atom.model_ops.sampler import SAMPLER_EPS, sampler_from_config
 from atom.models.registry import mono_decode_installers
@@ -1034,6 +1039,7 @@ class ModelRunner:
         )
         self._served = None
         self._verify_one_broadcast = envs.ATOM_SPEC_VERIFY_ONE_BROADCAST
+        self._fused_verify = FusedVerify() if envs.ATOM_SPEC_FUSED_VERIFY else None
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         self.forward_done_event = torch.cuda.Event()
@@ -3429,6 +3435,24 @@ class ModelRunner:
             and not (noise is not None and noise.any())
         )
 
+    def _fused_verify_serves(self, constraints, top_ks, top_ps, all_greedy) -> bool:
+        """Whether `fused_verify` takes this verify: the switch, and a step
+        whose stock verify is exact match or synthetic acceptance on picks
+        from temperature alone, every rank holding the same logits. Reads only
+        the batch, so every rank answers alike."""
+        if self._fused_verify is None or constraints is not None:
+            return False
+        if not all_greedy and (
+            top_ks is not None
+            or top_ps is not None
+            or _draft_lossless(self) is not None
+        ):
+            return False
+        synthetic = self.rejection_sampler.synthetic_acceptance_rates
+        if all_greedy and synthetic is None and RELAXED_TOP_N > 1:
+            return False
+        return get_pcp_world_size() == 1 and not (pcp_is_enabled() or sp_is_enabled())
+
     def flush_pp_send(self) -> bool:
         """Flush pending PP isend. Returns True for call_func wait_out."""
         if self._pp_pending_send:
@@ -3486,6 +3510,8 @@ class ModelRunner:
         constraints = TokenConstraints.apply(self, batch, logits, spec_decode_metadata)
         # Whether every TP rank already emits rank 0's ids.
         ids_agreed = False
+        # The next step's input ids, where the verify gave them.
+        fused_next_ids = None
         if spec_decode_metadata is None:
             # The LM head emitted one row per row the step FORWARDED, which a
             # decode keeps at `running_bs` for the draft pass that follows it
@@ -3528,6 +3554,28 @@ class ModelRunner:
             # The step override verified on the GPU: the rejection sampler's
             # (output_token_ids [bs, k + 1], verdict [3, bs]).
             sampled_tokens, verdict = self._served.verify_outputs(bs)
+            num_bonus_tokens, num_reject_tokens, anchors = verdict
+            next_token_locs = num_bonus_tokens
+            spec_counts = verdict[:2]
+        elif self._fused_verify_serves(constraints, top_ks, top_ps, all_greedy):
+            # Same ids on every rank (`fused_verify`): no broadcast below.
+            synthetic = self.rejection_sampler.synthetic_acceptance_rates
+            sampled_tokens, verdict, fused_next_ids = self._fused_verify(
+                logits,
+                spec_decode_metadata.input_ids,
+                spec_decode_metadata.cu_num_draft_tokens,
+                spec_decode_metadata.target_logits_indices,
+                spec_decode_metadata.bonus_logits_indices,
+                spec_decode_metadata.num_spec_steps,
+                temperatures,
+                SAMPLER_EPS,
+                (
+                    None
+                    if synthetic is None
+                    else _get_synthetic_cond_rates(synthetic, logits.device)
+                ),
+            )
+            ids_agreed = True
             num_bonus_tokens, num_reject_tokens, anchors = verdict
             next_token_locs = num_bonus_tokens
             spec_counts = verdict[:2]
@@ -3682,7 +3730,9 @@ class ModelRunner:
 
         draft_token_ids: np.ndarray | None = None
         next_token_ids = None
-        if hasattr(self, "drafter"):
+        if fused_next_ids is not None:
+            next_token_ids = fused_next_ids
+        elif hasattr(self, "drafter"):
             next_token_ids = torch.gather(
                 sampled_tokens.view(bs, batch.num_spec_step + 1),
                 1,
