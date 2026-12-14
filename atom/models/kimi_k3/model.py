@@ -1993,10 +1993,16 @@ class KimiFullAttention(nn.Module):
         return projected, q, kv, index_q
 
     def _gated_core(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        front: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """sigmoid(g_proj) * attention output, i.e. ``o_proj``'s input, and its
-        activation scale when ``o_proj`` runs fp8 (else None)."""
+        activation scale when ``o_proj`` runs fp8 (else None). ``front``
+        (ATOM_MONO_DSA_FRONT): ``(both, q, kv)`` -- ``kimi_k3_dsa_front_qkvg``'s
+        merged output and normed q_a / kv_a, already made by the mono front
+        launch from the seam's rows (``hidden_states``)."""
         # deepseek_v2 pattern: one _fuse_rmsnorm_quant kernel does q_a norm +
         # kv_a norm (+ q-activation quant), then q's scale is forwarded into the
         # MLA module (q_proj consumes it).
@@ -2009,7 +2015,14 @@ class KimiFullAttention(nn.Module):
 
         index_q = None
         gate = None
-        if self.dsa_front_name is not None:
+        if front is not None:
+            # index_q stays None: the indexer projects q itself either way
+            both, q, kv = front
+            split = self._qkvg_merge.split
+            projected, gate = both[:, :split], both[:, split:]
+            projected = torch.split(projected, self.projection_split_sizes, dim=-1)
+            k_rope, q_scale = projected[2], None
+        elif self.dsa_front_name is not None:
             merge = self._qkvg_merge
             if merge is not None and merge.ready:
                 both, q, kv, index_q = torch.ops.aiter.kimi_k3_dsa_front_qkvg(
@@ -2096,12 +2109,16 @@ class KimiFullAttention(nn.Module):
         return self.o_proj(attn_out, x_scale=attn_scale)
 
     def forward_pre_o(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        front: tuple | None = None,
     ) -> torch.Tensor:
         """``forward`` without ``o_proj``: the bf16 gated core, for the mono K2
         kernel that applies ``o_proj`` itself (``mono.weights.bind_moe`` refuses
-        a quantized ``o_proj``, so there is never an activation scale)."""
-        attn_out, attn_scale = self._gated_core(positions, hidden_states)
+        a quantized ``o_proj``, so there is never an activation scale).
+        ``front``: as ``_gated_core``'s."""
+        attn_out, attn_scale = self._gated_core(positions, hidden_states, front)
         assert attn_scale is None, "o_proj is quantized; K2 reads it as bf16"
         return attn_out
 

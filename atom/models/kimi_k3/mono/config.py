@@ -67,6 +67,12 @@ SITU_LINEAR_BETA = 25.0
 # the GEMV task tile the in-projection is padded up to
 GEMV_ROWS = 16
 
+# a DSA layer's front (``kernels.attention.dsa_front``): fused_qkv_a's split --
+# q_lora, kv_lora, rope, then the indexer's key and head weights riding in it --
+# and g_proj's rows a TP8 rank (12 heads x 128), merged behind them
+DSA_FRONT_SPLIT = (1536, 512, 64, 128, 32)
+DSA_G_ROWS = 1536
+
 
 @dataclass(frozen=True)
 class Dims:

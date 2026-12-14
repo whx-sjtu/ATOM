@@ -39,6 +39,8 @@ import torch
 
 from atom.models.kimi_k3.mono.config import (
     ATTN_RES_BLOCK,
+    DSA_FRONT_SPLIT,
+    DSA_G_ROWS,
     EXPERTS,
     HEAD_DIM,
     HIDDEN,
@@ -392,6 +394,69 @@ def bind_moe(layer, layer_id: int, dims: Dims, rank: int) -> MoeLayer:
         w2=w2,
         w2s=s2,
         ln_eps=_eps(moe.routed_expert_norm, f"{name} routed_expert_norm"),
+    )
+
+
+@dataclass(frozen=True)
+class DsaFront:
+    """What the D1a front (``kernels.attention.dsa_front``) reads for one DSA
+    layer: its attention seam, the merged ``[fused_qkv_a | g_proj]`` weight
+    (``_QkvgMerge.weight``, read in place) and the q_a / kv_a norms."""
+
+    layer_id: int
+    blocks: int
+    seam: AttnRes
+    w: torch.Tensor
+    q_nw: torch.Tensor
+    kv_nw: torch.Tensor
+    q_eps: float
+    kv_eps: float
+
+
+def bind_dsa_front(layer, layer_id: int) -> DsaFront:
+    """A DSA layer's front tensors, refused unless the production front they
+    replace is the one ``dsa_front`` reproduces: the merged BF16 GEMM, bf16
+    q_a / kv_a norms with no quant, the seam's out_norm unquantized."""
+    name = f"layer {layer_id}"
+    attn = layer.self_attn
+    merge = getattr(attn, "_qkvg_merge", None)
+    _need(
+        merge is not None and merge.ready,
+        f"{name}: no merged [fused_qkv_a | g_proj] (ATOM_FUSB_QKVG)",
+    )
+    w = merge.weight
+    split = sum(DSA_FRONT_SPLIT)
+    _need(
+        w.dtype == BF16
+        and tuple(w.shape) == (split + DSA_G_ROWS, HIDDEN)
+        and w.is_contiguous()
+        and merge.split == split,
+        f"{name}: merged front weight {w.dtype} {tuple(w.shape)} split {merge.split}",
+    )
+    _need(
+        tuple(attn.projection_split_sizes) == DSA_FRONT_SPLIT,
+        f"{name}: front split {attn.projection_split_sizes}",
+    )
+    _need(
+        attn.qknorm_dtype == BF16 and not attn.fuse_input_norm_quant,
+        f"{name}: the q_a / kv_a norms or the hidden rows are quantized",
+    )
+    site = layer.self_attention_attn_res
+    blocks, write_idx = layer_block(layer_id)
+    _need(write_idx < 0, f"{name}: closes a block")
+    _need(
+        site.num_blocks == blocks, f"{name}: seam mixes {site.num_blocks} blocks"
+    )
+    _need(site.out_quant_dtype is None, f"{name}: the seam's out_norm quantizes")
+    return DsaFront(
+        layer_id=layer_id,
+        blocks=blocks,
+        seam=_seam(site, f"{name} attn seam"),
+        w=w,
+        q_nw=_vec(attn.q_a_layernorm.weight, DSA_FRONT_SPLIT[0], f"{name}.q_a_norm"),
+        kv_nw=_vec(attn.kv_a_layernorm.weight, DSA_FRONT_SPLIT[1], f"{name}.kv_a_norm"),
+        q_eps=_eps(attn.q_a_layernorm, f"{name}.q_a_layernorm"),
+        kv_eps=_eps(attn.kv_a_layernorm, f"{name}.kv_a_layernorm"),
     )
 
 
