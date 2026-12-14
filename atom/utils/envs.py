@@ -1198,6 +1198,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_FUSED_DRAFT_PREP": lambda: _flag_env(
         "ATOM_DSPARK_FUSED_DRAFT_PREP", "0"
     ),
+    # The DSpark GQA draft's context K/V write (`dspark_kv_store`, after vLLM's
+    # VLLM_K31_BEAT_CTXKV): every layer's k/v rows in one GEMM, then K norm,
+    # RoPE, fp8 saturation and every layer's cache write in one launch,
+    # instead of 6 launches a layer. Off by default. Read at construction.
+    "ATOM_DSPARK_GQA_CTX_KV_FUSED": lambda: _flag_env(
+        "ATOM_DSPARK_GQA_CTX_KV_FUSED", "0"
+    ),
+    # The DSpark GQA draft's block pass: q/k norm, RoPE, fp8 saturation and
+    # the cache write in one launch a layer instead of 4. Off by default. Read
+    # at construction.
+    "ATOM_DSPARK_GQA_QKV_GLUE_FUSED": lambda: _flag_env(
+        "ATOM_DSPARK_GQA_QKV_GLUE_FUSED", "0"
+    ),
+    # The DSpark GQA draft's o_proj / down_proj all-reduce fused into the next
+    # residual add + RMSNorm (the aiter BF16 fused all-reduce the target's
+    # layers use), 10 launches fewer a block. Off by default. Read at
+    # construction.
+    "ATOM_DSPARK_GQA_AR_NORM_FUSED": lambda: _flag_env(
+        "ATOM_DSPARK_GQA_AR_NORM_FUSED", "0"
+    ),
     # Kimi-K3 DSpark draft: its MLA layers' BF16 W_K absorb bmm of <= 64 rows per
     # head on gfx950 takes an explicit Triton tile instead of aiter's untuned
     # default. The target's layers keep aiter's. Same output. On by default; 0

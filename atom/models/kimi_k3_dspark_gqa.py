@@ -76,6 +76,7 @@ from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.spec_decode.dspark_fused_prep import saturate_kv
+from atom.spec_decode.dspark_kv_store import cache_layout, norm_rope_store
 from atom.spec_decode.dspark_window_ring import (
     dspark_window_ring,
     ring_block_slots,
@@ -157,6 +158,8 @@ class KimiK3DSparkGQAAttention(nn.Module):
         self.kv = KVCacheBinding(layer_num)
         self.block_attn = None
         self._fused_saturate = envs.ATOM_DSPARK_FUSED_DRAFT_PREP
+        self._fused_glue = envs.ATOM_DSPARK_GQA_QKV_GLUE_FUSED
+        self._glue_key = self._glue_layout = None
 
     def use_block_read(self, block_attn) -> None:
         """Read the block through `block_attn`, and bind only a pool it was
@@ -177,6 +180,29 @@ class KimiK3DSparkGQAAttention(nn.Module):
         fwd_ctx = get_forward_context()
         attn_metadata = fwd_ctx.attn_metadata
 
+        layout = self._block_glue_layout()
+        if layout is not None:
+            # ATOM_DSPARK_GQA_QKV_GLUE_FUSED: norm, rope and the write in one
+            # launch, the write still before the read.
+            qkv = linear_out(self.qkv_proj(hidden_states))
+            q = norm_rope_store(
+                qkv,
+                positions,
+                attn_metadata.slot_mapping[: qkv.shape[0]],
+                self.k_norm.weight.view(1, -1),
+                self.k_norm.eps,
+                self.rotary_emb.cos_cache,
+                self.rotary_emb.sin_cache,
+                layout,
+                1,
+                self.num_kv_heads,
+                self.head_dim,
+                q_weight=self.q_norm.weight,
+                num_q_heads=self.num_heads,
+            )
+            o = self._attend_block(q, attn_metadata, self.kv.k_cache, self.kv.v_cache)
+            return linear_out(self.o_proj(o))
+
         q, k, v = self._qkv(hidden_states)
         q, k = self.qk_norm(q, k)
         # Norm, then rope: the reference's order.
@@ -195,6 +221,21 @@ class KimiK3DSparkGQAAttention(nn.Module):
         self._write_kv(k, v, attn_metadata.slot_mapping[:n], k_cache, v_cache)
         o = self._attend_block(q, attn_metadata, k_cache, v_cache)
         return linear_out(self.o_proj(o))
+
+    def _block_glue_layout(self):
+        """The bound pool's `CacheLayout` under ATOM_DSPARK_GQA_QKV_GLUE_FUSED,
+        else None (the per-op path)."""
+        if not (self._fused_glue and self.kv.bound):
+            return None
+        key = self.kv.k_cache.data_ptr()
+        if key != self._glue_key:
+            self._glue_layout, why = cache_layout(
+                [self.kv], self.num_kv_heads, self.head_dim
+            )
+            self._glue_key = key
+            if why is not None:
+                logger.warning("ATOM_DSPARK_GQA_QKV_GLUE_FUSED off: %s", why)
+        return self._glue_layout
 
     def _write_kv(self, k, v, slot_mapping, k_cache, v_cache) -> None:
         """Scatter K/V into this layer's rows of the pool: the block's own rows
@@ -393,6 +434,41 @@ class KimiK3DSparkGQA(KimiK3DSparkShardedHead, DSparkDraftModel):
             ]
         )
         self.final_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        if envs.ATOM_DSPARK_GQA_AR_NORM_FUSED:
+            # o_proj's and down_proj's all-reduce move into the next residual
+            # add + norm (aiter's BF16 fused all-reduce + RMSNorm); both check
+            # their flag at call time and ignore it at TP 1. Layer 0's input
+            # norm has no residual yet, so it keeps its plain norm.
+            for i, layer in enumerate(self.layers):
+                layer.self_attn.o_proj.reduce_results = False
+                layer.mlp.down_proj.reduce_results = False
+                layer.post_attention_layernorm.fused_allreduce = True
+                layer.input_layernorm.fused_allreduce = i > 0
+            self.final_norm.fused_allreduce = True
+        # ATOM_DSPARK_GQA_CTX_KV_FUSED: every layer's k/v weight rows and K
+        # norm weight, stacked so the context rows take one GEMM and one store
+        # launch. Allocated here so it is counted before the KV cache is
+        # sized; filled on use (`_stacked_ctx_kv`).
+        self._ctx_kv_src = self._ctx_kv_key = self._ctx_kv_layout = None
+        if envs.ATOM_DSPARK_GQA_CTX_KV_FUSED:
+            attn = self.layers[0].self_attn
+            for name, shape, like in (
+                (
+                    "_ctx_kv_weight",
+                    (len(self.layers) * 2 * attn.kv_size, self.hidden_size),
+                    attn.qkv_proj.weight,
+                ),
+                (
+                    "_ctx_k_norm_weight",
+                    (len(self.layers), attn.head_dim),
+                    attn.k_norm.weight,
+                ),
+            ):
+                self.register_buffer(
+                    name, torch.empty(shape, dtype=like.dtype), persistent=False
+                )
+        else:
+            self._ctx_kv_weight = self._ctx_k_norm_weight = None
         # The last row of the rope cache. YaRN sizes it from
         # `original_max_position_embeddings * factor`, which equals the target's
         # default `max_model_len`, while block positions reach T past it.
@@ -425,6 +501,65 @@ class KimiK3DSparkGQA(KimiK3DSparkShardedHead, DSparkDraftModel):
         the ranks' columns when ``fc`` is sharded."""
         ctx = self._gather_context(linear_out(self.fc(self.concat_taps(taps))))
         return self.hidden_norm(ctx)
+
+    def write_context_rows(self, ctx_hidden, positions, slot_mapping) -> None:
+        """Under ATOM_DSPARK_GQA_CTX_KV_FUSED, after vLLM's CTXKV lever: one
+        GEMM over every layer's k/v rows, then one launch for every layer's
+        K norm, RoPE and cache write."""
+        layout = self._ctx_kv_cache_layout() if slot_mapping is not None else None
+        if layout is None:
+            return super().write_context_rows(ctx_hidden, positions, slot_mapping)
+        attns = [layer.self_attn for layer in self.layers]
+        self._stacked_ctx_kv(attns)
+        attn = attns[0]
+        norm_rope_store(
+            tgemm.mm(ctx_hidden, self._ctx_kv_weight, None),
+            positions,
+            slot_mapping,
+            self._ctx_k_norm_weight,
+            attn.k_norm.eps,
+            attn.rotary_emb.cos_cache,
+            attn.rotary_emb.sin_cache,
+            layout,
+            len(attns),
+            attn.num_kv_heads,
+            attn.head_dim,
+        )
+
+    def _ctx_kv_cache_layout(self):
+        """The layers' `CacheLayout` under ATOM_DSPARK_GQA_CTX_KV_FUSED, or
+        None (the per-layer path), logged once a pool."""
+        attns = [layer.self_attn for layer in self.layers]
+        if self._ctx_kv_weight is None or not attns[0].kv.bound:
+            return None
+        key = attns[0].kv.k_cache.data_ptr()
+        if key != self._ctx_kv_key:
+            self._ctx_kv_key = key
+            layout, why = cache_layout(
+                [a.kv for a in attns], attns[0].num_kv_heads, attns[0].head_dim
+            )
+            eps = {(a.k_norm.eps, a.rotary_emb.cos_cache.data_ptr()) for a in attns}
+            if why is None and len(eps) != 1:
+                layout, why = None, "layers differ in K norm eps or RoPE"
+            self._ctx_kv_layout = layout
+            if why is not None:
+                logger.warning("ATOM_DSPARK_GQA_CTX_KV_FUSED off: %s", why)
+        return self._ctx_kv_layout
+
+    def _stacked_ctx_kv(self, attns) -> None:
+        # Filled on first use, after every layer's post-load hook, and again
+        # after a reload or when a layer's weight tensor is replaced.
+        src = tuple(a.qkv_proj.weight.data_ptr() for a in attns)
+        if src != self._ctx_kv_src:
+            torch.cat(
+                [a.qkv_proj.weight[a.q_size :] for a in attns], out=self._ctx_kv_weight
+            )
+            torch.stack([a.k_norm.weight for a in attns], out=self._ctx_k_norm_weight)
+            self._ctx_kv_src = src
+
+    def process_weights_after_loading(self) -> None:
+        # Parent first: only mark the stack stale.
+        self._ctx_kv_src = None
 
     def _build_block_attn(self, atom_config, attn):
         return DSparkGQABlockAttention(
