@@ -238,6 +238,10 @@ def _verify_step(monkeypatch, *, rank, one_gather, one_broadcast, received=None)
         _served=None,
         structured_output=None,
         _verify_one_broadcast=one_broadcast,
+        _fused_verify=None,  # ATOM_SPEC_FUSED_VERIFY off: the stock verify
+    )
+    runner._fused_verify_serves = MethodType(
+        runner_mod.ModelRunner._fused_verify_serves, runner
     )
     logits = torch.arange(5 * 8, dtype=torch.float32).view(5, 8)
     with pytest.raises(Emitted) as emitted:
