@@ -1898,6 +1898,24 @@ class MLAAttention(nn.Module):
         rows straight to o_proj.
         """
         if self.pbm_enabled:
+            if decode and not merge_in_fp32 and self.dcp_comm_backend == "mailbox":
+                # Kimi-K3 mono K2's ``dcp_uv``: W_UV and the merge in its launch
+                from atom.model_ops.dcp_ops import defer_uv_merge
+
+                rows = defer_uv_merge(
+                    o,
+                    lse,
+                    self.W_V_dcp,
+                    self.W_V_dcp_scale,
+                    self.dcp_group,
+                    owned_counts,
+                    self._dcp_fused_quant_dtype(),
+                    gate,
+                )
+                if rows is not None:
+                    return self.o_proj(
+                        rows.reshape(-1, self.num_heads * self.v_head_dim)
+                    )
             o = self._v_up_proj(
                 o, self.W_V_dcp, self.W_V_dcp_scale, num_heads=o.shape[1]
             )

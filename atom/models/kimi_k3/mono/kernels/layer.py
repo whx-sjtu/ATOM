@@ -37,6 +37,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from atom.models.kimi_k3.mono.kernels.attention import back as k2a
+from atom.models.kimi_k3.mono.kernels.attention import dcp_merge as dm
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     _SOURCES,
     COLS,
@@ -51,7 +52,7 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
 )
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
 from atom.mono.device import gemv
-from atom.mono.device.ops import kernel_symbol, load_ptr64, traced
+from atom.mono.device.ops import CM_DEV, kernel_symbol, load_ptr64, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
@@ -89,7 +90,8 @@ TL_POINTS = 21  # + 14 route's logits polled, 15 lnorm's latent sums in, 16 down
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
 assert E0_PAST + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0_PAST - O0
 
-REGIONS = ("part", "wgt", "msq", "xrdy", "ar", "dg") + k2b.REGIONS
+# ``dcp_merge``'s last: a debug build's region ids stay as they were
+REGIONS = ("part", "wgt", "msq", "xrdy", "ar", "dg") + k2b.REGIONS + ("crdy", "cmb")
 
 _STREAM = fx.Stream(None)
 
@@ -151,6 +153,14 @@ class K2Build:
     # past one token group, the early GEMVs' x staged by LDS DMA, k2b.DMA_DEPTH
     # units in flight and no registers (``gemv.staged_units_dma``)
     early_dma: bool = field(default=False, metadata={"sym": "ed"})
+    # a DSA layer's DCP LSE merge (aiter's mailbox combine, gated) in this
+    # launch, up to ``dm.MAX_ROWS``: every CTA pushes its PBM partials, CTAs 0
+    # .. combine them into the core rows, which o_proj waits for under its
+    # weights (``dcp_merge``); the same bits as the combine's launch
+    dcp_merge: bool = field(default=False, metadata={"sym": "dm"})
+    # ``dcp_merge`` with W_UV here too: the attention's latent partials and
+    # W_UV in, the PBM GEMM's launch gone (``dm.stage_uv_push``); other sums
+    dcp_uv: bool = field(default=False, metadata={"sym": "du"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
 
@@ -191,6 +201,17 @@ ABI = KernelAbi(
         "reset",
         "diag",
         "tl",
+        # ``dcp_merge`` (a DSA layer's DCP LSE merge in this launch): the
+        # attention's PBM partials [S, 96, 128] bf16, their LSEs [S, 96] f32,
+        # the output gate [S, 1536] bf16 (its row stride) and the rows' local
+        # key counts int32 [S]; 0 in every other build
+        "dcp_o",
+        "dcp_lse",
+        "dcp_gate",
+        "dcp_gate_sb",
+        "dcp_rows",
+        # ``dcp_uv``: W_UV [96, 128, 512] bf16 (``dcp_o`` the latent then)
+        "dcp_wv",
     )
 )
 
@@ -250,15 +271,20 @@ def early_cta0(key: K2Build) -> int:
 
 
 def peer_extra(key: K2Build) -> tuple:
-    """The opt-in peer regions ``key`` pushes into (``k2b.EXTRA_PEER``)."""
+    """The opt-in peer regions ``key`` pushes into (``k2b.EXTRA_PEER``, then
+    ``dcp_merge``'s CMB)."""
     on = {"rlogp": key.route_parts, "lsq": key.ln_sq}
-    return tuple(r for r in k2b.EXTRA_PEER if on[r])
+    cmb = ("cmb",) if key.dcp_merge else ()
+    return tuple(r for r in k2b.EXTRA_PEER if on[r]) + cmb
 
 
 def peer_layout(s, extra=()):
     """K2a's AR and DG regions, then K2b's (``extra``: its opt-in ones past
-    them): name -> (byte offset, bytes)."""
+    them, then ``dcp_merge``'s CMB, sized for the widest step it takes):
+    name -> (byte offset, bytes)."""
     pairs = {"ar": k2a.ar_pairs(s), "dg": k2a.dg_pairs(s), **k2b.peer_pairs(s, extra)}
+    if "cmb" in extra:
+        pairs["cmb"] = dm.cmb_pairs(min(s, dm.MAX_ROWS))
     return pair_layout(pairs.items())
 
 
@@ -275,6 +301,10 @@ def scratch_layout(key: K2Build) -> dict:
     lay = dict(a)
     for name, (o, n) in b.items():
         lay[name] = ((end + 15) // 16 * 16 + o, n)
+    if key.dcp_merge:
+        # past every other region: the rest keep their offsets
+        end = max(o + n for o, n in lay.values())
+        lay["crdy"] = ((end + 15) // 16 * 16, dm.ctas(s) * 8)
     return lay
 
 
@@ -288,7 +318,13 @@ def plain_layout(key: K2Build) -> dict:
     s = key.tokens
     lay = k2b.plain_layout(k2b.MoeBuild(tokens=s))
     end = max(o + n for o, n in lay.values())
-    return {**lay, **byte_layout((("xrow", s * HIDDEN * 2),), start=end)}
+    lay = {**lay, **byte_layout((("xrow", s * HIDDEN * 2),), start=end)}
+    if key.dcp_merge:
+        # ``dcp_merge``'s core rows, past x's: a CTA still loading them never
+        # sees an AttnRes CTA's x stores
+        end = max(o + n for o, n in lay.values())
+        lay = {**lay, **byte_layout((("core", dm.core_bytes(s)),), start=end)}
+    return lay
 
 
 def plain_bytes(key: K2Build) -> int:
@@ -296,17 +332,24 @@ def plain_bytes(key: K2Build) -> int:
 
 
 @traced
-def stage_oproj(c, gi):
+def stage_oproj(c, gi, take=None):
     """o_proj tasks gi, gi + 256 (< 448): every task's weights in flight at
     once (one memory latency, not two), then the MFMAs, a token group's core
     rows at a time. A CTA with one task loads its own slab again for the
-    round it skips (cache hits), not task 447's on 64 CTAs at once."""
+    round it skips (cache hits), not task 447's on 64 CTAs at once.
+    ``take`` (``dcp_merge``): the second round's task instead, a combine
+    CTA's (``stage_oproj_merged``)."""
+    if const_expr(take is not None):
+        stage_oproj_merged(c, [gi, take])
+        return
     # K2's bf16 GEMV weights (here, the MoE's early / shared down / up) a load
     # two slabs of 8 rows (``gemv.chunk_ops`` paired)
     ops = [
         k2a.o_loads(c, k2a.o_task_or(gi, gi + BLOCKS * j), paired=True)
         for j in range(O_ROUNDS)
     ]
+    if const_expr(c.get("dcp_merge", False)):
+        dm.wait_core(c)
     for g in range_constexpr(c["G"]):
         # ``stage_o`` ends at a barrier: the previous group's core rows are read
         cg = k2a.group_view(c, g)
@@ -315,6 +358,31 @@ def stage_oproj(c, gi):
             t = gi + BLOCKS * j
             if t < OTASKS:
                 k2a.stage_o(cg, t, ops[j])
+
+
+@traced
+def stage_oproj_merged(c, tasks):
+    """``stage_oproj`` of a ``dcp_merge`` build's AttnRes CTA: its tasks
+    ``tasks`` (one round each; past 447 none), after the merged core rows."""
+    ops = [
+        k2a.o_loads(c, k2a.o_task_or(tasks[0], tasks[j]), paired=True)
+        for j in range(O_ROUNDS)
+    ]
+    dm.wait_core(c)
+    k2a.load_core(c)
+    for j in range_constexpr(O_ROUNDS):
+        if tasks[j] < OTASKS:
+            k2a.stage_o(c, tasks[j], ops[j])
+
+
+def merged_tasks(bid, s):
+    """A ``dcp_merge`` build's AttnRes CTA bid: its own o_proj task and the
+    one it takes over from combine CTA bid - ``dm.ctas`` (none past 2
+    ``dm.ctas``: its second round's task, past 447). The combine CTAs take
+    none: their weights would otherwise load only after their combine, and
+    every AttnRes column waits on the slowest task."""
+    n = dm.ctas(s)
+    return o_slot(bid), (bid < 2 * n).select(o_slot(bid - n), o_slot(bid) + BLOCKS)
 
 
 @traced
@@ -374,7 +442,7 @@ def symbol(key: K2Build) -> str:
     sym = symbol_params(key)
     if key.early_paired:
         del sym["ep"]
-    for name in HANDOFFS + FRONT:
+    for name in HANDOFFS + FRONT + ("dcp_merge", "dcp_uv"):
         if not getattr(key, name):
             del sym[_SYM[name]]
     return kernel_symbol("k3_mono_k2", **sym)
@@ -393,6 +461,9 @@ def build(key: K2Build):
     assert s >= 1 and NA * G <= THREADS
     # ``route_fast`` adds the parts' logits (RLOGP) itself
     assert key.route_parts or not key.route_fast, key
+    # ``dcp_merge``: one token group, its combine on its AttnRes CTAs
+    assert not key.dcp_merge or s <= dm.MAX_ROWS, key
+    assert key.dcp_merge or not key.dcp_uv, key
     # the early GEMVs stage their K slice a slab at a time; ``xl`` holds the
     # widest slab any of the three kinds asks for (one slab, i.e. the whole
     # slice, at every row count up to 8)
@@ -472,6 +543,12 @@ def build(key: K2Build):
         reset: Int32,
         diag: Int64,
         tl: Int64,
+        dcp_o: Int64,
+        dcp_lse: Int64,
+        dcp_gate: Int64,
+        dcp_gate_sb: Int32,
+        dcp_rows: Int64,
+        dcp_wv: Int64,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -526,6 +603,7 @@ def build(key: K2Build):
             "group0_first": key.group0_first,
             "route_fast": key.route_fast,
             "early_dma": key.early_dma,
+            "dcp_merge": key.dcp_merge,
             "put": mb.put,
             "put_bf": mb.put_bf,
             "put_words": mb.put_words,
@@ -583,8 +661,20 @@ def build(key: K2Build):
                 "ln_w": ln_w,
                 "w_up": w_up,
                 "out": out,
+                "dcp_o": dcp_o,
+                "dcp_lse": dcp_lse,
+                "dcp_gate": dcp_gate,
+                "dcp_gate_sb": dcp_gate_sb,
+                "dcp_rows": dcp_rows,
+                "dcp_wv": dcp_wv,
             },
         }
+        if const_expr(key.dcp_merge):
+            # the core rows are this launch's: merged into ``plain``, read
+            # there at device scope (``k2a.load_core``)
+            c["args"]["core"] = plain + fx.Int64(plain_lay["core"][0])
+            c["core_cm"] = CM_DEV
+            c["crdy"] = sreg(scratch, lay["crdy"][0], "crdy")
         for region in (
             "part",
             "wgt",
@@ -605,6 +695,15 @@ def build(key: K2Build):
             c["estg"] = sreg(scratch, lay["estg"][0], "estg")
         on, tls = key.timeline, lds.tls.ptr
         stamp_begin(on, tls, tid, TL_POINTS)
+        # ---- ``dcp_merge``: the PBM partials pushed before any weight load (a
+        # load waits for every older one), then the combine on CTAs 0 ..
+        if const_expr(key.dcp_merge):
+            enter_stage("k2.cmb")
+            if const_expr(key.dcp_uv):
+                dm.stage_uv_push(c)
+            dm.stage_push(c, data=not key.dcp_uv)
+            if bid < dm.ctas(s):
+                dm.stage_combine(c)
         # ---- o_proj on every CTA (``o_slot``)
         eb = bid - e0
         lb = eb - k2b.R_TASKS
@@ -630,7 +729,14 @@ def build(key: K2Build):
         # ---- AttnRes: the reduced o_proj -> x; then route
         if bid < NA:
             enter_stage("k2.o")
-            stage_oproj(c, o_slot(bid))
+            if const_expr(key.dcp_merge):
+                # bound before the traced ``if``: a name its branch binds is
+                # not seen past it
+                first, take = merged_tasks(bid, s)
+                if bid >= dm.ctas(s):
+                    stage_oproj(c, first, take)
+            else:
+                stage_oproj(c, o_slot(bid))
             stage_attnres(c, bid, 0, on, tls)
             stamp(on, tls, tid, 13)
             stage_routes(c, bid)
@@ -732,6 +838,12 @@ def build(key: K2Build):
         reset: Int32,
         diag: Int64,
         tl: Int64,
+        dcp_o: Int64,
+        dcp_lse: Int64,
+        dcp_gate: Int64,
+        dcp_gate_sb: Int32,
+        dcp_rows: Int64,
+        dcp_wv: Int64,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -768,6 +880,12 @@ def build(key: K2Build):
             reset,
             diag,
             tl,
+            dcp_o,
+            dcp_lse,
+            dcp_gate,
+            dcp_gate_sb,
+            dcp_rows,
+            dcp_wv,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)
