@@ -407,7 +407,6 @@ class DsaFront:
     blocks: int
     seam: AttnRes
     w: torch.Tensor
-    split: int  # fused_qkv_a's columns of the merged output
     q_nw: torch.Tensor
     kv_nw: torch.Tensor
     q_eps: float
@@ -454,7 +453,6 @@ def bind_dsa_front(layer, layer_id: int) -> DsaFront:
         blocks=blocks,
         seam=_seam(site, f"{name} attn seam"),
         w=w,
-        split=merge.split,
         q_nw=_vec(attn.q_a_layernorm.weight, DSA_FRONT_SPLIT[0], f"{name}.q_a_norm"),
         kv_nw=_vec(attn.kv_a_layernorm.weight, DSA_FRONT_SPLIT[1], f"{name}.kv_a_norm"),
         q_eps=_eps(attn.q_a_layernorm, f"{name}.q_a_layernorm"),

@@ -49,7 +49,7 @@ def _layer(layer_id=3, **over):
 
 def test_binds_a_production_dsa_front():
     front = bind_dsa_front(_layer(15), 15)
-    assert front.blocks == 2 and front.split == sum(DSA_FRONT_SPLIT)
+    assert front.blocks == 2
     assert front.w.shape == (sum(DSA_FRONT_SPLIT) + DSA_G_ROWS, HIDDEN)
 
 
