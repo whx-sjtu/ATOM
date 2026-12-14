@@ -396,6 +396,73 @@ def bind_moe(layer, layer_id: int, dims: Dims, rank: int) -> MoeLayer:
 
 
 @dataclass(frozen=True)
+class DsaFront:
+    """What the D1a front (``kernels.attention.dsa_front``) reads for one DSA
+    layer: its attention seam, the merged ``[fused_qkv_a | g_proj]`` weight
+    (``_QkvgMerge.weight``, read in place) and the q_a / kv_a norms."""
+
+    layer_id: int
+    blocks: int
+    seam: AttnRes
+    w: torch.Tensor
+    split: int  # fused_qkv_a's columns of the merged output
+    q_nw: torch.Tensor
+    kv_nw: torch.Tensor
+    q_eps: float
+    kv_eps: float
+
+
+def bind_dsa_front(layer, layer_id: int) -> DsaFront:
+    """A DSA layer's front tensors, refused unless the production front they
+    replace is the one ``dsa_front`` reproduces: the merged BF16 GEMM, bf16
+    q_a / kv_a norms with no quant, the seam's out_norm unquantized."""
+    from atom.models.kimi_k3.mono.kernels.attention import dsa_front as d1a
+
+    name = f"layer {layer_id}"
+    attn = layer.self_attn
+    merge = getattr(attn, "_qkvg_merge", None)
+    _need(
+        merge is not None and merge.ready,
+        f"{name}: no merged [fused_qkv_a | g_proj] (ATOM_FUSB_QKVG)",
+    )
+    w = merge.weight
+    _need(
+        w.dtype == BF16
+        and tuple(w.shape) == (d1a.W_ROWS, HIDDEN)
+        and w.is_contiguous()
+        and merge.split == d1a.A_ROWS,
+        f"{name}: merged front weight {w.dtype} {tuple(w.shape)} split {merge.split}",
+    )
+    _need(
+        list(attn.projection_split_sizes)
+        == [d1a.QL, d1a.KVL, d1a.ROPE, d1a.IKD, d1a.IVN],
+        f"{name}: front split {attn.projection_split_sizes}",
+    )
+    _need(
+        attn.qknorm_dtype == BF16 and not attn.fuse_input_norm_quant,
+        f"{name}: the q_a / kv_a norms or the hidden rows are quantized",
+    )
+    site = layer.self_attention_attn_res
+    blocks, write_idx = layer_block(layer_id)
+    _need(write_idx < 0, f"{name}: closes a block")
+    _need(
+        site.num_blocks == blocks, f"{name}: seam mixes {site.num_blocks} blocks"
+    )
+    _need(site.out_quant_dtype is None, f"{name}: the seam's out_norm quantizes")
+    return DsaFront(
+        layer_id=layer_id,
+        blocks=blocks,
+        seam=_seam(site, f"{name} attn seam"),
+        w=w,
+        split=merge.split,
+        q_nw=_vec(attn.q_a_layernorm.weight, d1a.QL, f"{name}.q_a_layernorm"),
+        kv_nw=_vec(attn.kv_a_layernorm.weight, d1a.KVL, f"{name}.kv_a_layernorm"),
+        q_eps=_eps(attn.q_a_layernorm, f"{name}.q_a_layernorm"),
+        kv_eps=_eps(attn.kv_a_layernorm, f"{name}.kv_a_layernorm"),
+    )
+
+
+@dataclass(frozen=True)
 class LayerPlan:
     """What a decoder layer contributes to a mono step: its K1 and K2, or
     neither (the layer falls back to the original modules)."""

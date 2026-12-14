@@ -33,7 +33,7 @@ returns it as the single pending and folds any two it was handed into K1's one
 
 import logging
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 import torch
@@ -53,6 +53,7 @@ from atom.models.kimi_k3.mono.config import (
     layer_block,
 )
 from atom.models.kimi_k3.mono.kernels import layer as k2
+from atom.models.kimi_k3.mono.kernels.attention import dsa_front as d1a
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
 from atom.models.kimi_k3.mono.plan import (
@@ -62,7 +63,7 @@ from atom.models.kimi_k3.mono.plan import (
     width_key,
     width_refusal,
 )
-from atom.models.kimi_k3.mono.weights import bind_model
+from atom.models.kimi_k3.mono.weights import bind_dsa_front, bind_model
 from atom.mono.dsa_indexer import kernel as kix
 from atom.mono.dsa_indexer.runner import IndexerRunner
 from atom.mono.runtime.aux_taps import AuxTaps, bind_aux_taps
@@ -108,12 +109,17 @@ class WidthBuild:
     k2_keys: dict[int, k2.K2Build]
     k2_launchers: dict[k2.K2Build, object]
     indexer: object | None = None
+    # ATOM_MONO_DSA_FRONT: the DSA layers' D1a front build a layer, its
+    # launchers (empty past ``d1a.MAX_S`` rows: those run the seam and GEMM)
+    front_keys: dict = field(default_factory=dict)
+    front_launchers: dict = field(default_factory=dict)
 
     def kernels(self) -> list:
         ix = [] if self.indexer is None else [(self.indexer, kix.ABI)]
         return (
             [(f, k1.ABI) for f in self.k1_launchers.values()]
             + [(f, k2.ABI) for f in self.k2_launchers.values()]
+            + [(f, d1a.ABI) for f in self.front_launchers.values()]
             + ix
         )
 
@@ -196,6 +202,15 @@ def _lean_width(built: WidthBuild, spilled: list) -> WidthBuild | None:
     leaner build (``_lean_k1`` / ``_lean_k2``). None when no spilled launcher
     has one (an indexer spill, or K1 / K2 builds lean already): there is
     nothing leaner to build."""
+    fronts = set(built.front_launchers.values())
+    if any(f in fronts for f in spilled):
+        # ATOM_MONO_DSA_FRONT has no leaner build: its layers keep the seam,
+        # the GEMM and the norms
+        logger.warning("Kimi-K3 mono: the D1a front spilled; DSA fronts off")
+        built = replace(built, front_keys={}, front_launchers={})
+        spilled = [f for f in spilled if f not in fronts]
+        if not spilled:
+            return built
     k1_lean = _lean_keys(built.k1_launchers, spilled, _lean_k1)
     k2_lean = _lean_keys(built.k2_launchers, spilled, _lean_k2)
     if not k1_lean and not k2_lean:
@@ -300,6 +315,8 @@ class K3MonoDecodeRunner:
     k1_tail = MappingProxyType({})  # KdaPreBuild field -> on (``K1_KDA_TAIL_ENVS``)
     k1_w_lines = False  # ``kda.w_line_at``'s switch
     k1_wi_rt = False  # ``KdaPreBuild.wi_rt`` on every K1 build
+    dsa_front = False  # ATOM_MONO_DSA_FRONT
+    fronts = MappingProxyType({})  # DSA layer id -> ``weights.DsaFront``
     handoffs = MappingProxyType({})  # K2Build field -> on (``K2_HANDOFF_ENVS``)
     front = MappingProxyType({})  # K2Build field -> on (``K2_FRONT_ENVS``)
     front_ab = MappingProxyType(
@@ -318,6 +335,7 @@ class K3MonoDecodeRunner:
         self.k1_spread = _agree_k1_spread(group)
         self.k1_w_lines = _agree_env("ATOM_MONO_K1_W_LINES", group)
         self.k1_wi_rt = _agree_env("ATOM_MONO_K1_WI_RT", group)
+        self.dsa_front = _agree_env("ATOM_MONO_DSA_FRONT", group)
         self.k1_tail = {
             name: _agree_env(env, group) for env, name in K1_KDA_TAIL_ENVS.items()
         }
@@ -374,6 +392,7 @@ class K3MonoDecodeRunner:
         )
         first = next(p for p in self.plans if p.mono)
         self.device = first.kda.w_in.device
+        self.fronts = self._bind_fronts() if self.dsa_front else {}
         # ATOM_MONO_TIMELINE=<prefix> (debug, --enforce-eager): K1 / K2 built
         # with their phase stamps, saved per layer as ``timeline`` describes
         tl_prefix = envs.ATOM_MONO_TIMELINE
@@ -404,6 +423,27 @@ class K3MonoDecodeRunner:
             logger.info("mono DSA indexer off: %s", why)
             self.ix = None
         self._allocate()
+
+    def _bind_fronts(self) -> dict:
+        """ATOM_MONO_DSA_FRONT: the K2-only (DSA) layers' D1a front tensors. A
+        layer refused keeps its three launches; the front waits on no peer, so
+        that is this rank's choice alone."""
+        fronts = {}
+        for plan in self.plans:
+            if not plan.ffn_only:
+                continue
+            try:
+                fronts[plan.layer_id] = bind_dsa_front(
+                    self.inner.layers[plan.layer_id], plan.layer_id
+                )
+            except MonoUnsupported as why:
+                logger.warning(
+                    "Kimi-K3 mono: layer %d keeps its DSA front launches (%s)",
+                    plan.layer_id,
+                    why,
+                )
+        logger.info("Kimi-K3 mono D1a front on %d DSA layers", len(fronts))
+        return fronts
 
     def _state_len(self) -> int:
         """The conv state's window, a build constant: ``CONV_WIDTH - 1`` plus the
@@ -533,6 +573,8 @@ class K3MonoDecodeRunner:
             k2.scratch_bytes(key) for key in self._k2_keys(MAX_ROWS).values()
         )
         nbytes = max(widest_k1, widest_k2)
+        fronts = self._front_keys(d1a.MAX_S).values()
+        nbytes = max([nbytes, *(d1a.scratch_bytes(key) for key in fronts)])
         if self.ix is not None:
             nbytes = max(nbytes, self.ix.scratch_bytes)
         # a debug build's per-CTA wait records sit past every kernel's regions
@@ -554,6 +596,9 @@ class K3MonoDecodeRunner:
         self.plain_bytes = max(
             *(k1.plain_bytes(key) for key in self._k1_keys(MAX_ROWS, 1).values()),
             *(k2.plain_bytes(key) for key in self._k2_keys(MAX_ROWS).values()),
+        )
+        self.plain_bytes = max(
+            [self.plain_bytes, *(d1a.plain_bytes(key) for key in fronts)]
         )
         if self.ix is not None:
             self.plain_bytes = max(self.plain_bytes, self.ix.plain_bytes)
@@ -636,10 +681,29 @@ class K3MonoDecodeRunner:
             if p.moe is not None
         }
 
+    def _front_keys(self, rows: int) -> dict[int, d1a.DsaFrontBuild]:
+        """The D1a front build of each bound DSA layer at ``rows`` (none past
+        ``d1a.MAX_S``). A token's sums are its own: the query length is not
+        the front's."""
+        if rows > d1a.MAX_S:
+            return {}
+        return {
+            layer_id: d1a.DsaFrontBuild(
+                tokens=rows,
+                nblocks=f.blocks,
+                eps=f.seam.eps,
+                out_eps=f.seam.out_eps,
+                q_eps=f.q_eps,
+                kv_eps=f.kv_eps,
+            )
+            for layer_id, f in self.fronts.items()
+        }
+
     def _build_width(self, key: int) -> WidthBuild:
         rows, qlen = _width(key)
         k1_keys = self._k1_keys(rows, qlen)
         k2_keys = self._k2_keys(rows, qlen)
+        front_keys = self._front_keys(rows)
         return WidthBuild(
             k1_keys=k1_keys,
             k1_launchers={k: k1.build(k) for k in set(k1_keys.values())},
@@ -647,6 +711,8 @@ class K3MonoDecodeRunner:
             k2_launchers={k: k2.build(k) for k in set(k2_keys.values())},
             # past the indexer's widths the DSA layers run their own
             indexer=None if self.ix is None else self.ix.launcher(rows, qlen),
+            front_keys=front_keys,
+            front_launchers={k: d1a.build(k) for k in set(front_keys.values())},
         )
 
     def prepare(self, rows: int, qlen: int) -> bool:
@@ -742,7 +808,7 @@ class K3MonoDecodeRunner:
         else:
             if plan.ffn_only:
                 core, prefix = self._pre_o_core(
-                    plan, positions, prefix, blocks, add, add2
+                    build, plan, positions, prefix, blocks, add, add2
                 )
             else:
                 delta = add if add2 is None else (add2 if add is None else add + add2)
@@ -753,7 +819,7 @@ class K3MonoDecodeRunner:
         self._write_aux(plan.layer_id, out, blocks)
         return out
 
-    def _pre_o_core(self, plan, positions, prefix, blocks, add, add2):
+    def _pre_o_core(self, build, plan, positions, prefix, blocks, add, add2):
         """A full-attention layer that runs K2: the production
         attention up to ``o_proj``'s input, to be handed to K2 in place of K1's.
 
@@ -762,8 +828,16 @@ class K3MonoDecodeRunner:
         seam's ``prefix`` is a fresh tensor (the previous layer always hands an
         FFN output, so it takes the ``add`` branch), which K2 updates in place
         exactly as it does on a KDA layer."""
-        layer, normed, prefix, _, _ = self._seam(plan, prefix, blocks, add, add2)
-        core = layer.self_attn.forward_pre_o(positions, normed)
+        front = self._dsa_front(build, plan, prefix, blocks, add, add2)
+        if front is not None:
+            # the seam ran in the launch: ``prefix`` holds prefix + delta, as
+            # K1 leaves it
+            layer = self.inner.layers[plan.layer_id]
+            x, front = front
+            core = layer.self_attn.forward_pre_o(positions, x, front=front)
+        else:
+            layer, normed, prefix, _, _ = self._seam(plan, prefix, blocks, add, add2)
+            core = layer.self_attn.forward_pre_o(positions, normed)
         rows = prefix.size(0)
         if (
             core.dim() != 2
@@ -778,6 +852,55 @@ class K3MonoDecodeRunner:
                 f"{core.dtype} stride {core.stride()} for an {rows}-row step"
             )
         return core, prefix
+
+    def _dsa_front(self, build, plan, prefix, blocks, add, add2):
+        """ATOM_MONO_DSA_FRONT: the D1a launch -- the seam (``prefix`` +=
+        delta in place), ``[fused_qkv_a | g_proj]`` and the q_a / kv_a norms
+        -> ``(x rows, (both, q, kv))``; None where the layer runs them as its
+        own three launches (no build at this width, or inputs it is not
+        written for)."""
+        from atom.model_ops.kimi_k3.attention_residual import (
+            materialize_column_output,
+        )
+
+        key = build.front_keys.get(plan.layer_id)
+        if key is None:
+            return None
+        add = materialize_column_output(add)
+        add2 = materialize_column_output(add2)
+        delta = add if add2 is None else (add2 if add is None else add + add2)
+        rows = prefix.size(0)
+        if (
+            delta is None
+            or blocks is None
+            or rows != key.tokens
+            or any(
+                t.dtype != torch.bfloat16 or t.stride() != (d1a.HIDDEN, 1)
+                for t in (prefix, delta)
+            )
+            or delta.size(0) != rows
+            or blocks.stride(-1) != 1
+        ):
+            return None
+        f = self.fronts[plan.layer_id]
+        both = prefix.new_empty(rows, d1a.W_ROWS)
+        q = prefix.new_empty(rows, d1a.QL)
+        kv = prefix.new_empty(rows, d1a.KVL)
+        p = torch.Tensor.data_ptr
+        args = d1a.ABI.pack({
+            "prefix": p(prefix), "delta": p(delta), "blocks": p(blocks),
+            "blk_sm": blocks.stride(0), "blk_sr": blocks.stride(1),
+            "ares_nw": p(f.seam.nw), "ares_qk": p(f.seam.qk),
+            "in_nw": p(f.seam.out_nw), "w": p(f.w), "q_nw": p(f.q_nw),
+            "kv_nw": p(f.kv_nw), "out": p(both), "q_out": p(q), "kv_out": p(kv),
+            "scratch": p(self.scratch), "plain": p(self.plain),
+            # a K1 slot: no KDA layer has a DSA layer's id
+            "layer": plan.layer_id,
+        })  # fmt: skip
+        _run_compiled(build.front_launchers[key], *args, torch.cuda.current_stream())
+        nx = rows * d1a.HIDDEN * 2
+        x = self.plain.view(torch.uint8)[:nx].view(torch.bfloat16).view(rows, -1)
+        return x, (both, q, kv)
 
     def _seam(self, plan, prefix, blocks, add, add2):
         """The layer's attention-side AttnRes seam, on the blocks behind it."""
