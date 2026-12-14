@@ -110,7 +110,7 @@ class WidthBuild:
     k2_launchers: dict[k2.K2Build, object]
     indexer: object | None = None
     # ATOM_MONO_DSA_FRONT: the DSA layers' D1a front build a layer, its
-    # launchers (empty past ``d1a.MAX_S`` rows: those run the seam and GEMM)
+    # launchers (empty past ``d1a.SEAM14_ROWS`` rows: those run the three)
     front_keys: dict = field(default_factory=dict)
     front_launchers: dict = field(default_factory=dict)
 
@@ -573,7 +573,7 @@ class K3MonoDecodeRunner:
             k2.scratch_bytes(key) for key in self._k2_keys(MAX_ROWS).values()
         )
         nbytes = max(widest_k1, widest_k2)
-        fronts = self._front_keys(d1a.MAX_S).values()
+        fronts = self._front_keys(d1a.SEAM14_ROWS).values()
         nbytes = max([nbytes, *(d1a.scratch_bytes(key) for key in fronts)])
         if self.ix is not None:
             nbytes = max(nbytes, self.ix.scratch_bytes)
@@ -682,10 +682,11 @@ class K3MonoDecodeRunner:
         }
 
     def _front_keys(self, rows: int) -> dict[int, d1a.DsaFrontBuild]:
-        """The D1a front build of each bound DSA layer at ``rows`` (none past
-        ``d1a.MAX_S``). A token's sums are its own: the query length is not
-        the front's."""
-        if rows > d1a.MAX_S:
+        """The D1a front build of each bound DSA layer at ``rows``: its 14-CTA
+        seam, so none past ``d1a.SEAM14_ROWS`` (at 16 rows the 56-CTA build
+        was no faster than the three launches: mb-r2front). A token's sums are
+        its own: the query length is not the front's."""
+        if rows > d1a.SEAM14_ROWS:
             return {}
         return {
             layer_id: d1a.DsaFrontBuild(
@@ -695,7 +696,7 @@ class K3MonoDecodeRunner:
                 out_eps=f.seam.out_eps,
                 q_eps=f.q_eps,
                 kv_eps=f.kv_eps,
-                seam_ctas=d1a.NA // 4 if rows <= d1a.SEAM14_ROWS else d1a.NA,
+                seam_ctas=d1a.NA // 4,
             )
             for layer_id, f in self.fronts.items()
         }

@@ -1006,7 +1006,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # a width instead of 15. Same store, same values. Same on every TP rank.
     "ATOM_MONO_K1_WI_RT": lambda: os.getenv("ATOM_MONO_K1_WI_RT", "0") == "1",
     # Kimi-K3.1 mono: a DSA layer's AttnRes seam, merged [fused_qkv_a | g_proj]
-    # GEMV and q_a / kv_a RMSNorm as one launch on steps of <= 16 rows
+    # GEMV and q_a / kv_a RMSNorm as one launch on steps of <= 8 rows
     # (kernels/attention/dsa_front.py, after vLLM's D1a), in place of three.
     # BF16 sums in another order. 0 (default) keeps the three launches.
     "ATOM_MONO_DSA_FRONT": lambda: os.getenv("ATOM_MONO_DSA_FRONT", "0") == "1",
