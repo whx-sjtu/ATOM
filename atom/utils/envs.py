@@ -2284,6 +2284,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE": lambda: _flag_env(
         "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE"
     ),
+    # lmcache_mp: hold a decoding request's prompt save until it finishes
+    # (emitted then as a late save), off the decode steps. For low load (C1).
+    "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.
