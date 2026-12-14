@@ -26,6 +26,12 @@ MLA) reads the same tensors as before.
                         q_a / kv_a RMSNorm of the token's QA row -> ``q_out``
                         [S, 1536], ``kv_out`` [S, 512] bf16
 
+``DsaFrontBuild.seam_ctas`` 14 (S <= 8: four slices' sources fit a CTA's LDS):
+the seam on CTAs 0 .. 13, four of K1's 128-column slices each, so every task
+has its own GEMV CTA (14 ..) streaming from kernel start -- a CU streams ~20
+GB/s, so tasks left for after the seam end ~10 us past the rest. The same
+seam arithmetic slice by slice (``seam_multi``), the same sums.
+
 Rounding: the seam is K1's; every GEMV output is bf16(fp32 sum) as the GEMM's,
 the sums in another order (BF16 linear, the SA precision policy's); the norm is
 aiter's formula, ``(x rsq(ss / n + eps)) w`` rounded once to bf16.
@@ -42,13 +48,19 @@ from flydsl.expr.typing import Int32, Int64
 from atom.models.kimi_k3.mono.config import DSA_FRONT_SPLIT, DSA_G_ROWS
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     COLS,
+    GSL,
     HIDDEN,
     LDS_PAD,
     NA,
+    QC,
     attnres,
     bf4_words,
     bf16r,
+    f32_of,
     ld_bf4,
+    stage_gate,
+    stage_slice,
+    sum_polled,
 )
 from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
@@ -65,7 +77,8 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
 )
-from atom.mono.device.sync import Mailbox, sreg
+from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
+from atom.mono.device.sync import Mailbox, publish, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
@@ -86,6 +99,11 @@ NORM0 = 40  # token t's norm on attn CTA NORM0 + t (past the late tasks' CTAs)
 MAX_S = 16
 XT = 8  # x rows staged a tile (16 padded 7168-wide rows exceed LDS)
 XROW = HIDDEN + LDS_PAD
+LDS_LIMIT = 163840  # gfx950's LDS a workgroup
+SEAM14_ROWS = 8  # the 14-CTA seam's rows at most (four slices' sources in LDS)
+# timeline points: start, slice, gate, mix (x out), x staged, gemv done, late
+# done, norm done
+TL_POINTS = 8
 
 assert W_ROWS % ROWS == 0 and 0 < LATE <= NORM0 and NORM0 + MAX_S <= NA
 # the late tasks are g_proj's (no in-launch reader); the norm reads tasks < 128
@@ -109,6 +127,10 @@ class DsaFrontBuild:
     # tasks 200 .. 237 on the attn CTAs once their seam is done (else, as
     # vLLM's D1a, a second task on GEMV CTAs 56 .. 93 after their first)
     late_attn: bool = field(default=True, metadata={"sym": "la"})
+    # the seam's CTAs: 56 (a slice each) or 14 (four each; S <= 8)
+    seam_ctas: int = field(default=NA, metadata={"sym": "na"})
+    # per-CTA phase stamps (``TL_POINTS``) -> ``tl`` [CTA][points] int64
+    timeline: bool = field(default=False, metadata={"sym": "t"})
 
 
 def symbol(key: DsaFrontBuild) -> str:
@@ -134,6 +156,7 @@ ABI = KernelAbi(
         "scratch",
         "plain",
         "layer",
+        "tl",
     )
 )
 
@@ -187,6 +210,8 @@ def gemv_task(c, task):
         gemv.rows_to_lds(
             tid, c["xbuf"] + fx.Int64(t0 * HIDDEN * 2), HIDDEN, n, c["xl"], XROW, CM_DEV
         )
+        if const_expr(t0 == 0):
+            c["stamp"](4)
         acc = gemv.mfmas(lane, wave, c["xl"], XROW, HIDDEN, n, ops)
         fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
         gpu.barrier()
@@ -202,6 +227,7 @@ def gemv_task(c, task):
         if live & (task < QA_TASKS):
             c["put_bf"](c["qa"], t * QA + col, [v0, v1])
         gpu.barrier()
+    c["stamp"](5)
 
 
 # ---------------------------------------------------------------- norm
@@ -251,6 +277,84 @@ def stage_norm(c, t):
     gpu.barrier()
 
 
+# ---------------------------------------------------------------- seam (14 CTAs)
+@traced
+def mix_multi(c, tasks, words):
+    """K1's ``stage_mix`` for this CTA's slices ``tasks`` (their sources at
+    ``vals`` + k ``words``): every slice's mix and MSQ partial first, then the
+    one MSQ wait, then x and XRDY a slice -- K1's arithmetic in K1's order."""
+    s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
+    a = c["args"]
+    nw = s * (ns + 1)
+    if tid < nw:
+        v = c["poll"]([(c["wgt"], tid, 1)])[0][0]
+        fx.ptr_store(f32_of(v), red + tid)
+    gpu.barrier()
+    mine = tid < s * QC
+    t = fx.min(tid // QC, s - 1)
+    cc = (tid % QC) * 4
+    mixes = []
+    for k, task in enumerate(tasks):
+        mixed = []
+        for j in range_constexpr(4):
+            acc = fx.Float32(0.0)
+            for src in range_constexpr(ns):
+                acc = acc + fx.ptr_load(red + (t * (ns + 1) + src)) * fx.ptr_load(
+                    c["vals"] + (k * words + (t * ns + src) * COLS + cc + j)
+                )
+            mixed.append(acc / fx.ptr_load(red + (t * (ns + 1) + ns)))
+        sq = (
+            mixed[0] * mixed[0]
+            + mixed[1] * mixed[1]
+            + mixed[2] * mixed[2]
+            + mixed[3] * mixed[3]
+        )
+        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        if mine & (lane % 32 == 0):
+            c["put"](c["msq"], task * s + t, sq)
+        mixes.append(mixed)
+    gpu.barrier()
+    if tid < 8 * s:
+        g = tid // s
+        tt = tid % s
+        vals = c["poll"]([(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)])
+        fx.ptr_store(sum_polled(vals), red + (128 + g * s + tt))
+    gpu.barrier()
+    tot = fx.ptr_load(red + (128 + t))
+    for g in range_constexpr(1, 8):
+        tot = tot + fx.ptr_load(red + (128 + g * s + t))
+    r = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
+    for k, task in enumerate(tasks):
+        c0 = task * COLS
+        wn = ld_bf4(a["in_nw"], c0 + cc)
+        xw = bf4_words([mixes[k][j] * r * wn[j] for j in range(4)])
+        if mine:
+            at = (t * HIDDEN + c0 + cc) // 2
+            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+    for task in tasks:
+        publish(c["put"], c["xrdy"], task, fx.Int32(1), tid == 0)
+
+
+@traced
+def seam_multi(c, bid, na, on, tls):
+    """The seam on CTA ``bid`` of ``na``: slices bid, bid + na, .. (each its
+    own ``vals``), token bid's gate, then ``mix_multi``."""
+    s, ns = c["S"], c["NS"]
+    words = s * ns * COLS
+    tasks = [bid + na * k for k in range(NA // na)]
+    enter_stage("k1.slice")
+    for k, task in enumerate(tasks):
+        stage_slice({**c, "vals": c["vals"] + k * words}, task)
+    stamp(on, tls, c["tid"], 1)
+    enter_stage("k1.gate")
+    if bid < s:
+        stage_gate(c, bid)
+    stamp(on, tls, c["tid"], 2)
+    enter_stage("k1.mix")
+    mix_multi(c, tasks, words)
+    stamp(on, tls, c["tid"], 3)
+
+
 # ---------------------------------------------------------------- kernel
 _BUILDS: dict = {}
 
@@ -259,12 +363,20 @@ def build(key: DsaFrontBuild):
     if key in _BUILDS:
         return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
-    assert 1 <= s <= MAX_S and 1 <= key.nblocks
+    na = key.seam_ctas
+    spc = NA // na  # slices a seam CTA
+    late = max(TASKS - (BLOCKS - na), 0)  # tasks for the seam CTAs after it
+    norm0 = NORM0 if late else 0
+    assert 1 <= s <= MAX_S and 1 <= key.nblocks and na in (NA, NA // 4)
+    assert late <= norm0 or not late and s <= na
+    assert spc * s * ns * COLS * 4 + WAVES * 64 * 4 * 4 + 64 <= LDS_LIMIT, (s, ns)
+    assert spc == 1 or key.late_attn, "seam_ctas 14: no late tasks to place"
     lay = scratch_layout(key)
+    on = key.timeline
 
     @fx.struct
     class AttnLds:
-        vals: fx.Array[fx.Float32, s * ns * COLS, 16]
+        vals: fx.Array[fx.Float32, spc * s * ns * COLS, 16]
 
     @fx.struct
     class GemvLds:
@@ -278,6 +390,7 @@ def build(key: DsaFrontBuild):
     @fx.struct
     class Smem:
         red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
+        tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     keyed = key_tuple(key, SOURCES)
     name = symbol(key)
@@ -301,6 +414,7 @@ def build(key: DsaFrontBuild):
         scratch: Int64,
         plain: Int64,
         layer: Int32,
+        tl: Int64,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -354,21 +468,32 @@ def build(key: DsaFrontBuild):
         }
         for region in lay:
             c[region] = sreg(scratch, lay[region][0], region)
-        if bid < NA:
-            attnres(c, bid, s, False, None)
-            if const_expr(key.late_attn):  # noqa: SIM102
-                if bid < LATE:
+        tls = lds.tls.ptr
+        c["stamp"] = lambda k: stamp(on, tls, tid, k)
+        stamp_begin(on, tls, tid, TL_POINTS)
+        if bid < na:
+            if const_expr(spc == 1):
+                attnres(c, bid, s, on, tls)
+            else:
+                seam_multi(c, bid, na, on, tls)
+            if const_expr(late and key.late_attn):  # noqa: SIM102
+                if bid < late:
                     enter_stage("d1a.late")
-                    gemv_task(c, GEMV_CTAS + bid)
+                    gemv_task(c, BLOCKS - na + bid)
+            stamp(on, tls, tid, 6)
             enter_stage("d1a.norm")
-            if (bid >= NORM0) & (bid < NORM0 + s):
-                stage_norm(c, bid - NORM0)
+            if (bid >= norm0) & (bid < norm0 + s):
+                stage_norm(c, bid - norm0)
+            stamp(on, tls, tid, 7)
         else:
-            enter_stage("d1a.gemv")
-            gemv_task(c, bid - NA)
-            if const_expr(not key.late_attn):  # noqa: SIM102
-                if bid < NA + LATE:
-                    gemv_task(c, bid - NA + GEMV_CTAS)
+            if bid < na + TASKS:
+                enter_stage("d1a.gemv")
+                gemv_task(c, bid - na)
+            if const_expr(late and not key.late_attn):  # noqa: SIM102
+                if bid < na + late:
+                    gemv_task(c, bid - na + BLOCKS - na)
+            stamp(on, tls, tid, 6)
+        stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
     @flyc.jit
     def launch(
@@ -389,6 +514,7 @@ def build(key: DsaFrontBuild):
         scratch: Int64,
         plain: Int64,
         layer: Int32,
+        tl: Int64,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -410,6 +536,7 @@ def build(key: DsaFrontBuild):
             scratch,
             plain,
             layer,
+            tl,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(dsa_front, launch)

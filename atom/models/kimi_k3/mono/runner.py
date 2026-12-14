@@ -695,6 +695,7 @@ class K3MonoDecodeRunner:
                 out_eps=f.seam.out_eps,
                 q_eps=f.q_eps,
                 kv_eps=f.kv_eps,
+                seam_ctas=d1a.NA // 4 if rows <= d1a.SEAM14_ROWS else d1a.NA,
             )
             for layer_id, f in self.fronts.items()
         }
@@ -895,7 +896,7 @@ class K3MonoDecodeRunner:
             "kv_nw": p(f.kv_nw), "out": p(both), "q_out": p(q), "kv_out": p(kv),
             "scratch": p(self.scratch), "plain": p(self.plain),
             # a K1 slot: no KDA layer has a DSA layer's id
-            "layer": plan.layer_id,
+            "layer": plan.layer_id, "tl": 0,
         })  # fmt: skip
         _run_compiled(build.front_launchers[key], *args, torch.cuda.current_stream())
         nx = rows * d1a.HIDDEN * 2
