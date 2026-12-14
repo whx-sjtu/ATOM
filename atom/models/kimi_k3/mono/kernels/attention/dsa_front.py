@@ -66,6 +66,7 @@ from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device import gemv
 from atom.mono.device.ops import (
     CM_DEV,
+    CM_NT,
     bf16_pair,
     bf_hi,
     bf_lo,
@@ -131,6 +132,10 @@ class DsaFrontBuild:
     seam_ctas: int = field(default=NA, metadata={"sym": "na"})
     # per-CTA phase stamps (``TL_POINTS``) -> ``tl`` [CTA][points] int64
     timeline: bool = field(default=False, metadata={"sym": "t"})
+    # <= 8 rows: the first ``w_split`` of a wave's 7 weight chunks issued
+    # before the x wait, the rest after x's loads (0: all before, x staged
+    # behind every one of them). The same operands into the same MFMAs
+    w_split: int = field(default=0, metadata={"sym": "ws"})
 
 
 def symbol(key: DsaFrontBuild) -> str:
@@ -203,13 +208,35 @@ def gemv_task(c, task):
     time into LDS. bf16 sums -> ``out``; q_c / kv_c rows also -> QA."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
-    ops = gemv.loads(lane, wave, a["w"], task * ROWS, HIDDEN, nt=not c["w_cached"])
+    per, nch = gemv.chunks(HIDDEN)
+    r_w, cm = rsrc(a["w"]), 0 if c["w_cached"] else CM_NT
+
+    def chunk(i):  # ``gemv.loads``' chunk i
+        k0 = fx.min(wave + WAVES * i, nch - 1) * gemv.KCH
+        return gemv.chunk_ops(r_w, task * ROWS, HIDDEN, k0, lane, False, cm)
+
+    ws = c["w_split"] if s <= XT else 0
+    ops = [chunk(i) for i in range(ws or per)]
     wait_x(c)
+    if const_expr(ws):
+        # x into registers, then the rest of the weights, then x into LDS: its
+        # stores wait for x alone (vmcnt counts in order), the weights stream on
+        xs = gemv.rows_loads(tid, c["xbuf"], s, HIDDEN, HIDDEN)
+        ops += [chunk(i) for i in range(ws, per)]
+        gemv.rows_store(tid, xs, s, HIDDEN, c["xl"], XROW)
+        gpu.barrier()
     for t0 in range_constexpr(0, s, XT):
         n = min(XT, s - t0)
-        gemv.rows_to_lds(
-            tid, c["xbuf"] + fx.Int64(t0 * HIDDEN * 2), HIDDEN, n, c["xl"], XROW, CM_DEV
-        )
+        if const_expr(not ws):
+            gemv.rows_to_lds(
+                tid,
+                c["xbuf"] + fx.Int64(t0 * HIDDEN * 2),
+                HIDDEN,
+                n,
+                c["xl"],
+                XROW,
+                CM_DEV,
+            )
         if const_expr(t0 == 0):
             c["stamp"](4)
         acc = gemv.mfmas(lane, wave, c["xl"], XROW, HIDDEN, n, ops)
@@ -441,6 +468,7 @@ def build(key: DsaFrontBuild):
             "q_eps": key.q_eps,
             "kv_eps": key.kv_eps,
             "w_cached": key.w_cached,
+            "w_split": key.w_split,
             "put": mb.put,
             "put_bf": mb.put_bf,
             "poll": mb.poll,
