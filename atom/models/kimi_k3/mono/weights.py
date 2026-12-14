@@ -39,6 +39,8 @@ import torch
 
 from atom.models.kimi_k3.mono.config import (
     ATTN_RES_BLOCK,
+    DSA_FRONT_SPLIT,
+    DSA_G_ROWS,
     EXPERTS,
     HEAD_DIM,
     HIDDEN,
@@ -416,8 +418,6 @@ def bind_dsa_front(layer, layer_id: int) -> DsaFront:
     """A DSA layer's front tensors, refused unless the production front they
     replace is the one ``dsa_front`` reproduces: the merged BF16 GEMM, bf16
     q_a / kv_a norms with no quant, the seam's out_norm unquantized."""
-    from atom.models.kimi_k3.mono.kernels.attention import dsa_front as d1a
-
     name = f"layer {layer_id}"
     attn = layer.self_attn
     merge = getattr(attn, "_qkvg_merge", None)
@@ -426,16 +426,16 @@ def bind_dsa_front(layer, layer_id: int) -> DsaFront:
         f"{name}: no merged [fused_qkv_a | g_proj] (ATOM_FUSB_QKVG)",
     )
     w = merge.weight
+    split = sum(DSA_FRONT_SPLIT)
     _need(
         w.dtype == BF16
-        and tuple(w.shape) == (d1a.W_ROWS, HIDDEN)
+        and tuple(w.shape) == (split + DSA_G_ROWS, HIDDEN)
         and w.is_contiguous()
-        and merge.split == d1a.A_ROWS,
+        and merge.split == split,
         f"{name}: merged front weight {w.dtype} {tuple(w.shape)} split {merge.split}",
     )
     _need(
-        list(attn.projection_split_sizes)
-        == [d1a.QL, d1a.KVL, d1a.ROPE, d1a.IKD, d1a.IVN],
+        tuple(attn.projection_split_sizes) == DSA_FRONT_SPLIT,
         f"{name}: front split {attn.projection_split_sizes}",
     )
     _need(
@@ -455,8 +455,8 @@ def bind_dsa_front(layer, layer_id: int) -> DsaFront:
         seam=_seam(site, f"{name} attn seam"),
         w=w,
         split=merge.split,
-        q_nw=_vec(attn.q_a_layernorm.weight, d1a.QL, f"{name}.q_a_layernorm"),
-        kv_nw=_vec(attn.kv_a_layernorm.weight, d1a.KVL, f"{name}.kv_a_layernorm"),
+        q_nw=_vec(attn.q_a_layernorm.weight, DSA_FRONT_SPLIT[0], f"{name}.q_a_norm"),
+        kv_nw=_vec(attn.kv_a_layernorm.weight, DSA_FRONT_SPLIT[1], f"{name}.kv_a_norm"),
         q_eps=_eps(attn.q_a_layernorm, f"{name}.q_a_layernorm"),
         kv_eps=_eps(attn.kv_a_layernorm, f"{name}.kv_a_layernorm"),
     )

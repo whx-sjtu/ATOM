@@ -39,6 +39,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
+from atom.models.kimi_k3.mono.config import DSA_FRONT_SPLIT, DSA_G_ROWS
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     COLS,
     HIDDEN,
@@ -71,14 +72,10 @@ from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 
-QL = 1536  # q_lora_rank
-KVL = 512  # kv_lora_rank
-ROPE = 64
-IKD = 128  # the indexer key (wk rows)
-IVN = 32  # the indexer head weights (weights_proj rows)
-A_ROWS = QL + KVL + ROPE + IKD + IVN  # 2272: fused_qkv_a's rows (indexer's ride in it)
-G_ROWS = 12 * 128  # 1536: g_proj's rows a rank (12 heads x v_head_dim)
-W_ROWS = A_ROWS + G_ROWS  # 3808: ``_QkvgMerge.weight``
+# q_lora, kv_lora, rope, the indexer key (wk) and head weights (weights_proj)
+QL, KVL, ROPE, IKD, IVN = DSA_FRONT_SPLIT
+A_ROWS = sum(DSA_FRONT_SPLIT)  # 2272: fused_qkv_a's rows
+W_ROWS = A_ROWS + DSA_G_ROWS  # 3808: ``_QkvgMerge.weight``
 ROWS = gemv.ROWS
 TASKS = W_ROWS // ROWS  # 238
 QA = QL + KVL  # 2048: a token's rows the norm reads
