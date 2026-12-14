@@ -106,6 +106,9 @@ class DsaFrontBuild:
     # the weight loads cached (whole lines from L2), not nontemporal: K1's
     # pick at one x slab (``kda.w_line_at``)
     w_cached: bool = field(default=True, metadata={"sym": "wc"})
+    # tasks 200 .. 237 on the attn CTAs once their seam is done (else, as
+    # vLLM's D1a, a second task on GEMV CTAs 56 .. 93 after their first)
+    late_attn: bool = field(default=True, metadata={"sym": "la"})
 
 
 def symbol(key: DsaFrontBuild) -> str:
@@ -353,15 +356,19 @@ def build(key: DsaFrontBuild):
             c[region] = sreg(scratch, lay[region][0], region)
         if bid < NA:
             attnres(c, bid, s, False, None)
-            enter_stage("d1a.late")
-            if bid < LATE:
-                gemv_task(c, GEMV_CTAS + bid)
+            if const_expr(key.late_attn):  # noqa: SIM102
+                if bid < LATE:
+                    enter_stage("d1a.late")
+                    gemv_task(c, GEMV_CTAS + bid)
             enter_stage("d1a.norm")
             if (bid >= NORM0) & (bid < NORM0 + s):
                 stage_norm(c, bid - NORM0)
         else:
             enter_stage("d1a.gemv")
             gemv_task(c, bid - NA)
+            if const_expr(not key.late_attn):  # noqa: SIM102
+                if bid < NA + LATE:
+                    gemv_task(c, bid - NA + GEMV_CTAS)
 
     @flyc.jit
     def launch(
