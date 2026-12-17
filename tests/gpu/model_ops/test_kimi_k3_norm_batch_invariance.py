@@ -3,9 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """BF16 normalization must not change when a prefix has different batch peers."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from atom.model_ops.kimi_k3 import attention_residual
 from atom.model_ops.kimi_k3.activations import rmsnorm_gated
 from atom.model_ops.kimi_k3.attention_residual import _apply_attn_res_impl
 
@@ -55,9 +58,20 @@ def test_bf16_gated_norm_prefill_batch_invariance(heads):
         assert torch.equal(output, _tile(baseline, rows))
 
 
-@pytest.mark.parametrize("blocks,add_count", [(1, 0), (3, 2)])
+@pytest.mark.parametrize("one_tile", [False, True])
+@pytest.mark.parametrize("blocks,add_count", [(1, 0), (3, 2), (8, 2)])
 @torch.inference_mode()
-def test_bf16_attn_res_batch_invariance(blocks, add_count):
+def test_bf16_attn_res_batch_invariance(blocks, add_count, one_tile, monkeypatch):
+    """Outside a forward, and on a decode step with the candidates in one
+    tile (ATOM_ATTN_RES_DECODE_ONE_TILE)."""
+    if one_tile:
+        monkeypatch.setenv("ATOM_ATTN_RES_DECODE_ONE_TILE", "1")
+        decode = SimpleNamespace(context=SimpleNamespace(is_prefill=False))
+        monkeypatch.setattr(attention_residual, "get_forward_context", lambda: decode)
+        # Every candidate (blocks + the prefix) in one power-of-two tile.
+        assert attention_residual._attn_res_bf16_config(blocks + 1)[2] == (
+            1 << blocks.bit_length()
+        )
     generator = torch.Generator().manual_seed(20261025 + blocks)
     prefix = torch.randn(8, 7168, generator=generator).bfloat16()
     block = torch.randn(8, blocks, 7168, generator=generator).bfloat16()
@@ -79,7 +93,7 @@ def test_bf16_attn_res_batch_invariance(blocks, add_count):
     )
     score_weight, norm_weight = score_weight.cuda(), norm_weight.cuda()
     baseline = None
-    for rows in (97, 512, 513, 8192):
+    for rows in (8, 20, 97, 512, 513, 8192):
         x = _tile(prefix, rows).cuda()
         residuals = _tile(block, rows).cuda()
         add = [_tile(a, rows).cuda() for a in adds] if add_count else [None, None]

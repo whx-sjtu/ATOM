@@ -480,6 +480,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_TRITON_MLA": lambda: os.getenv("ATOM_USE_TRITON_MLA", "0") == "1",
     # Keep MLA K/V absorb weights in BF16 instead of quantizing them to FP8.
     "ATOM_MLA_ABSORB_BF16": lambda: os.getenv("ATOM_MLA_ABSORB_BF16", "0") == "1",
+    # Attention-residual mix (Kimi-K3's AttnRes), BF16 output on a decode step:
+    # every candidate (up to 16) in one tile instead of two a tile. Batch
+    # invariant; the BF16 output can move one ulp. 0 keeps two a tile.
+    "ATOM_ATTN_RES_DECODE_ONE_TILE": lambda: _flag_env(
+        "ATOM_ATTN_RES_DECODE_ONE_TILE", "1"
+    ),
     # Opt in to direct K-up output when aiter's capability query supports it.
     "ATOM_MLA_ABSORB_BF16_FUSE_QOUT": lambda: (
         os.getenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0") == "1"
