@@ -292,6 +292,7 @@ def test_prefill_row_count_selects_projection_and_transport_together(
     transport = {
         "torch": torch,
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+        "envs": SimpleNamespace(ATOM_DCP_HEAD_MAJOR_LSE_FUSED=False),
     }
     exec(  # noqa: S102 - real transport wrapper, with collectives/kernels stubbed
         compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"),
@@ -354,6 +355,7 @@ def test_head_major_exchange_preserves_partials_and_fp32_lse(
     namespace = {
         "torch": torch,
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+        "envs": SimpleNamespace(ATOM_DCP_HEAD_MAJOR_LSE_FUSED=False),
     }
     exec(  # noqa: S102 - execute only the checked-in CPU wrapper bodies
         compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"),

@@ -784,6 +784,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_FP4_INDEX_STAGE_FUSED": lambda: _flag_env(
         "ATOM_DCP_FP4_INDEX_STAGE_FUSED", "0"
     ),
+    # DCP prefill, head-major merge: build the [H, B] FP32 LSE it sends (empty
+    # rows masked to -inf) in one kernel instead of a cast, an eq, a
+    # masked_fill and a transpose copy. Bit-identical. Off by default.
+    "ATOM_DCP_HEAD_MAJOR_LSE_FUSED": lambda: _flag_env(
+        "ATOM_DCP_HEAD_MAJOR_LSE_FUSED", "0"
+    ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
