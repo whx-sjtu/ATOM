@@ -626,7 +626,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
-    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # or a4w4 (MXFP4 activations). An explicit a8w4 / a4w4 applies to the
+    # target model's layers only: a speculative draft's (MTP / DSpark) MoE
+    # layers keep the auto format. The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
     .strip()
@@ -854,6 +856,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
+    # layer decodes off it (no dense MLA layer in the target, nor in a drafter
+    # that decodes under the target's metadata). 0 always builds it.
+    "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN": lambda: _flag_env(
+        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1"
+    ),
+    # DSA MTP verify decode under DCP: keep the target's native per-token MLA
+    # template in its buffers while the step's geometry repeats, instead of
+    # planning it again; the layers rewrite only its items' KV ranges.
+    # Bit-identical. 0 plans it every step.
+    "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
+        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "1"
+    ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel
     # and its plan regardless. On by default; needs an aiter with ROCm/aiter#6132.
@@ -984,6 +999,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_A8W4_ATTN": lambda: os.getenv("ATOM_DSV41_A8W4_ATTN", "auto")
     .strip()
     .lower(),
+    # Fold KV RoPE and quantization into the dual norm for fused A8W4.
+    "ATOM_DSV41_A8W4_NORM_ROPE": lambda: _flag_env("ATOM_DSV41_A8W4_NORM_ROPE", "1"),
     # DeepSeek-V4.1 mono decode's high-interactivity (hi) monokernels (the
     # `mono/hi` package, imported only with this on): on the decode steps it
     # serves, every decoder layer, the verify head, the DSpark draft and the
