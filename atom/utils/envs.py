@@ -1404,6 +1404,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
     ),
+    # Eager prefill: aiter's MXFP4 fused_moe gets no device row count when the
+    # host count already says every row is real (`_fused_moe_row_count`).
+    "ATOM_MOE_ELIDE_FULL_ROW_COUNT": lambda: (
+        os.getenv("ATOM_MOE_ELIDE_FULL_ROW_COUNT", "0") == "1"
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
