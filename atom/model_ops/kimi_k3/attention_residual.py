@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import torch
 
+from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import mark_trace
+from atom.utils.forward_context import get_forward_context
 
 try:
     import triton
@@ -225,6 +227,23 @@ _ATTN_RES_CATCHALL = (4, 2, 2)  # T > largest bucket
 # warp count at T=512 can move a value across a BF16 midpoint and alter MoE
 # routing when the same prefix is evaluated with different batch peers.
 _ATTN_RES_BF16_CONFIG = (8, 2, 2)
+# A decode step's BF16 mix takes up to this many candidates in one tile
+# (ATOM_ATTN_RES_DECODE_ONE_TILE).
+_ATTN_RES_BF16_MAX_TILE = 16
+
+
+def _attn_res_bf16_config(candidates: int):
+    """The BF16 mix's (num_warps, num_stages, BL). Keyed on the step kind and
+    the layer's candidates, never on T, so the output stays batch invariant.
+    A decode step takes every candidate (up to 16) in one tile: fewer online
+    softmax rescales, and the BF16 output can move one ulp. Prefill keeps two
+    candidates a tile: at prefill T one tile is slower from 4 candidates on."""
+    nw, ns, bl = _ATTN_RES_BF16_CONFIG
+    if envs.ATOM_ATTN_RES_DECODE_ONE_TILE:
+        context = get_forward_context().context
+        if context is not None and not context.is_prefill:
+            bl = min(_ATTN_RES_BF16_MAX_TILE, 1 << (candidates - 1).bit_length())
+    return nw, ns, bl
 
 
 def _pick_attn_res_config(tokens: int):
@@ -317,7 +336,7 @@ def _apply_attn_res_impl(
     pref = torch.empty_like(ps) if write_pref else ps
 
     nw, ns, bl = (
-        _ATTN_RES_BF16_CONFIG
+        _attn_res_bf16_config(Bp)
         if ps.dtype == torch.bfloat16 and quant_dtype is None
         else _pick_attn_res_config(T)
     )
