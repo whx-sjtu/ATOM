@@ -50,6 +50,7 @@ from atom.kv_transfer.disaggregation.pd_producer import mooncake_pd_producer_con
 from atom.kv_transfer.disaggregation.sharded_transfer import DCPShardPlan
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops import dsa_row_parallel
+from atom.model_ops import k31_kern as _k31_kern
 from atom.model_ops.attention_mla import (
     _MLA_SPLIT_BUDGET_AUTO,
     MLAAttention,
@@ -3077,13 +3078,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if row_parallel is not None:
                 # The step's DCP sparse prefill transport: rows.
                 attn_metadata.dcp_sparse_prefill_kv = row_parallel
-            elif self._dcp_sparse_prefill_mode == "q":
+            elif self._dcp_sparse_prefill_mode == "q" and (
+                _k31_kern.mla is None or self.dcp_world_size > 1
+            ):
                 self._sparse_prefill_work_plan(
                     attn_metadata,
                     prefix,
                     self.sparse_prefill_num_heads,
                     attn_metadata.sparse_kv_last_page_lens,
                 )
+            elif self._dcp_sparse_prefill_mode == "q":
+                pass  # K3.1 sparse MLA prefill kernel: no work plan (attention_mla)
             else:
                 self._dcp_sparse_prefill_step(
                     batch, attn_metadata, prefix, len(staged.sparse_counts)

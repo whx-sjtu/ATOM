@@ -51,8 +51,13 @@ def projection():
     ]
     assert len(constants) == 1
     # The decode q writer `_configure_dcp_prefill_routes` picks is not the
-    # V-up's concern (tests/model_ops/test_mla_nope_q_tail.py).
-    namespace = {"torch": torch, "select_decode_q_writer": lambda layer: None}
+    # V-up's concern (tests/model_ops/test_mla_nope_q_tail.py); the K3.1 kernel
+    # hooks are unset (ATOM_K31_KERN_DIR unset).
+    namespace = {
+        "torch": torch,
+        "select_decode_q_writer": lambda layer: None,
+        "_k31_kern": SimpleNamespace(kvb_kw=lambda *_: {}),
+    }
     exec(  # noqa: S102 - execute only the checked-in production method bodies
         compile(
             ast.Module(body=constants + methods, type_ignores=[]), str(path), "exec"

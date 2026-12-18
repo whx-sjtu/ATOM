@@ -20,6 +20,8 @@ from aiter import (
 )
 from aiter import indexer_qk_rope_quant_and_cache as _indexer_qk_rope_quant_and_cache
 
+from atom.model_ops import k31_kern as _k31_kern
+
 # The segmented (page_size>1) MLA cache kernels only exist in newer aiter
 # builds. Import them lazily so that the default page_size=1 path keeps working
 # on aiter versions that do not ship the seg variants.
@@ -2000,7 +2002,13 @@ class MLAAttention(nn.Module):
             _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
         else:
             _aiter_triton_fp8_bmm(
-                x, W_V, W_V_scale, group_size=128, YQ=output, transpose_bm=True
+                x,
+                W_V,
+                W_V_scale,
+                group_size=128,
+                YQ=output,
+                transpose_bm=True,
+                **_k31_kern.kvb_kw(x, W_V),
             )
         return output
 
@@ -2078,7 +2086,12 @@ class MLAAttention(nn.Module):
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L), Convert from (N, B, L) to (B, N, L)
             # ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
             ql_nope = _aiter_triton_fp8_bmm(
-                q_nope, W_K, W_K_scale, group_size=128, transpose_bm=True
+                q_nope,
+                W_K,
+                W_K_scale,
+                group_size=128,
+                transpose_bm=True,
+                **_k31_kern.kvb_kw(q_nope, W_K),
             )
         return ql_nope, q_pe
 
@@ -2964,36 +2977,59 @@ class MLAAttention(nn.Module):
                 }
             else:
                 work = {}
-            _, final_lse = mla_decode_fwd(
-                kernel_q,
-                kv_c_and_k_pe_cache.view(-1, page_size, 1, q.shape[-1]),
-                kernel_o,
-                paged_cu_seqlens_q,
-                paged_kv_indptr,
-                paged_kv_indices,
-                kv_last_page_lens,
-                max_q_len,
-                page_size=page_size,
-                # Must not be None: aiter then drops the work plan for
-                # 16-head BF16 at large batch (split-KV kernel), losing batch
-                # invariance and the > 4 GiB addressing on gfx950.
-                num_kv_splits=mla_dcp_sparse_prefill_kv_splits(
-                    nonps, 1 if dcp_kv else self.dcp_world_size
-                ),
-                sm_scale=self.scale,
-                q_scale=self._q_scale if is_fp8 else None,
-                kv_scale=self._k_scale if is_fp8 else None,
-                return_lse=return_lse,
-                # A whole-row plan has no split rows: skip the reduce launch.
-                # bf16 plans are whole on every path; fp8 ones only as the
-                # builder's native "q" plan, which IndexShare consumers reuse.
-                # Ignored without a work plan (non-persistent split-KV kernel).
-                has_partials=not (
-                    sparse_prefill_rows_whole(kernel_q.dtype, kv_c_and_k_pe_cache.dtype)
-                    or (sparse_dcp_persistent and self.dcp_sparse_prefill_plan_native)
-                ),
-                **work,
-            )
+            k31_mla = _k31_kern.mla is not None and self.dcp_world_size <= 1
+            if k31_mla:
+                # aiter_mla skips the work plan for this case: the K3.1 kernel reads the CSR rows only.
+                if not is_fp8 or return_lse or group_heads:
+                    raise RuntimeError(
+                        "K3.1 sparse MLA prefill: unsupported call (fp8 KV, no LSE, no head groups)"
+                    )
+                _k31_kern.mla(
+                    kernel_q,
+                    kv_c_and_k_pe_cache,
+                    kernel_o,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    self.scale,
+                    self._q_scale,
+                    self._k_scale,
+                )
+            else:
+                _, final_lse = mla_decode_fwd(
+                    kernel_q,
+                    kv_c_and_k_pe_cache.view(-1, page_size, 1, q.shape[-1]),
+                    kernel_o,
+                    paged_cu_seqlens_q,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    kv_last_page_lens,
+                    max_q_len,
+                    page_size=page_size,
+                    # Must not be None: aiter then drops the work plan for
+                    # 16-head BF16 at large batch (split-KV kernel), losing batch
+                    # invariance and the > 4 GiB addressing on gfx950.
+                    num_kv_splits=mla_dcp_sparse_prefill_kv_splits(
+                        nonps, 1 if dcp_kv else self.dcp_world_size
+                    ),
+                    sm_scale=self.scale,
+                    q_scale=self._q_scale if is_fp8 else None,
+                    kv_scale=self._k_scale if is_fp8 else None,
+                    return_lse=return_lse,
+                    # A whole-row plan has no split rows: skip the reduce launch.
+                    # bf16 plans are whole on every path; fp8 ones only as the
+                    # builder's native "q" plan, which IndexShare consumers reuse.
+                    # Ignored without a work plan (non-persistent split-KV kernel).
+                    has_partials=not (
+                        sparse_prefill_rows_whole(
+                            kernel_q.dtype, kv_c_and_k_pe_cache.dtype
+                        )
+                        or (
+                            sparse_dcp_persistent
+                            and self.dcp_sparse_prefill_plan_native
+                        )
+                    ),
+                    **work,
+                )
             if group_heads and final_lse is not None:
                 final_lse = final_lse.view(B, q.shape[1])
 

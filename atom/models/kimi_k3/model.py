@@ -31,6 +31,7 @@ from torch import nn
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops import dsa_row_parallel
+from atom.model_ops import k31_kern as _k31_kern
 from atom.model_ops.attention_mla import (
     MLAModules,
     qrep_tp_override,
@@ -2150,6 +2151,59 @@ class KimiKDAAttention(nn.Module):
         if state_indices_in is None:
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
+
+        k31_ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        if (
+            kda_metadata.num_prefills > 0
+            and _k31_kern.kda is not None
+            and self.o_norm.quant_type is None
+            and self._kda_gate_lower_bound is not None
+            and (k31_ckpt is None or "kda_tokens" not in k31_ckpt)
+            and cache.k_cache.size(1) == 3
+        ):
+            # K3.1 P kernels (atom/model_ops/k31_kern.py): conv, K1, K2 and o_norm in one call, states in place.
+            qsl_cpu = getattr(kda_metadata, "_k31_qsl_cpu", None)
+            if qsl_cpu is None:  # one readback a forward, shared by its KDA layers
+                qsl_cpu = query_start_loc.cpu()
+                kda_metadata._k31_qsl_cpu = qsl_cpu
+            o = _k31_kern.kda(
+                mixed_qkv,
+                gate,
+                beta,
+                out_gate,
+                conv_weights,
+                cache.k_cache,
+                ssm_state,
+                query_start_loc,
+                qsl_cpu,
+                state_indices,
+                state_indices_in,
+                kda_metadata.has_initial_state,
+                self.A_log,
+                self.dt_bias,
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+                self._kda_gate_lower_bound,
+            )
+            if k31_ckpt is not None:
+                # No mid-prompt rows ("kda_tokens"): the checkpoint states are the final ones, now in ssm_state.
+                write_state_checkpoints(
+                    ssm_state[state_indices],
+                    ssm_state,
+                    mixed_qkv,
+                    conv_state,
+                    k31_ckpt["rows"],
+                    k31_ckpt["slots"],
+                    k31_ckpt["offs"],
+                    k31_ckpt["is_end"],
+                    k31_ckpt["runtime"],
+                    query_start_loc,
+                    query_start_loc,
+                    chunk_size=1,
+                    conv_state_len=kda_metadata.ssm_conv_state_len,
+                    h_rows=k31_ckpt["h_rows"],
+                )
+            return self.o_proj(rearrange(o, "t h d -> t (h d)"))
 
         if kda_metadata.num_prefills > 0:
             route = _kda_route(kda_metadata)  # read once a layer

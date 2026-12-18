@@ -31,6 +31,7 @@ from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logi
 from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
 from atom.distributed.dcp_utils import get_dcp_group
+from atom.model_ops import k31_kern as _k31_kern
 from atom.utils import forward_context
 from atom.utils.region_graph import eager_region
 
@@ -287,7 +288,7 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
         for first, end in p.bands:
             span, local = slice(first, end), slice(first - lo, end - lo)
             offsets = rows.packed_offsets[span]
-            fp8_mqa_logits(
+            (_k31_kern.mqa or fp8_mqa_logits)(
                 Q=query[span],
                 KV=k_fp8,
                 kv_scales=k_scale,
