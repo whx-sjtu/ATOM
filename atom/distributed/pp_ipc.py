@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import math
 import pickle
 
 import torch
@@ -18,7 +19,6 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-_KEYS = ("hidden_states", "residual")
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 _HIP_DEVICE_MALLOC_DEFAULT = 0x0
 SLOTS = 3
@@ -32,11 +32,30 @@ _SENDS_MAX = 64
 _sends: list = []
 
 
+def _is_kimi_k3(hf_config) -> bool:
+    """Kimi-K3/K3.1: ATOM serves its text sub-config (model_type kimi_linear),
+    which carries the attention-residual block size the PP payload depends on."""
+    for c in (hf_config, getattr(hf_config, "text_config", None)):
+        if c is None:
+            continue
+        mt = str(getattr(c, "model_type", "") or "").lower()
+        if mt in ("kimi_k3", "kimi_k31") or getattr(c, "attn_res_block_size", None):
+            return True
+    return False
+
+
 def pp_ipc_enabled(config) -> bool:
     """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer at PP4 with one rank a
     stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
     PP4 is the only measured size (the ring and the doubled in-flight cap)."""
-    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
+    # ATOM_PP_IPC_K3: a Kimi-K3 PP4/PP8 prefill server takes it too (keys and
+    # shapes come from the model's make_empty_intermediate_tensors).
+    k3 = envs.ATOM_PP_IPC_K3 and _is_kimi_k3(config.hf_config)
+    if (
+        not envs.ATOM_PP_IPC
+        or config.pipeline_parallel_size != 4
+        and not (k3 and config.pipeline_parallel_size == 8)
+    ):
         return False
     sizes = (
         config.tensor_parallel_size,
@@ -50,9 +69,9 @@ def pp_ipc_enabled(config) -> bool:
     from atom.config import _is_minimax_m3_config
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 
-    if not _is_minimax_m3_config(config.hf_config):
-        return False
-    if not pd_producer_configured(config):
+    if not k3 and not (
+        _is_minimax_m3_config(config.hf_config) and pd_producer_configured(config)
+    ):
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
@@ -186,7 +205,9 @@ class _End:
 class PPIpcReceiver(_End):
     """The receiving side of one stage boundary (this stage's input)."""
 
-    def __init__(self, max_tokens: int, hidden: int, dtype: torch.dtype, aux_cols: int):
+    def __init__(self, max_tokens: int, layout, dtype: torch.dtype, aux_cols: int):
+        """layout: [(key, per-row shape)], e.g. hidden_states (H,) and
+        block_residual (blocks, H); the sender copies the keys in this order."""
         from aiter.dist.parallel_state import get_pp_group
 
         from atom.mono.runtime.hip_ipc import (
@@ -200,11 +221,15 @@ class PPIpcReceiver(_End):
         self.src = pp.ranks[(pp.rank_in_group - 1) % pp.world_size]
         self.group = pp.cpu_group
         self.device = torch.device("cuda", torch.cuda.current_device())
-        self.hidden, self.dtype, self.aux_cols = hidden, dtype, aux_cols
+        self.layout = [(k, tuple(shape)) for k, shape in layout]
+        self.dtype, self.aux_cols = dtype, aux_cols
         self.esize = torch.empty(0, dtype=dtype).element_size()
-        self.key_bytes = max_tokens * hidden * self.esize
+        self.key_bytes = [
+            max_tokens * math.prod(sh) * self.esize for _, sh in self.layout
+        ]
+        self.key_offs = [sum(self.key_bytes[:j]) for j in range(len(self.layout))]
         self.aux_bytes = max_tokens * aux_cols * self.esize
-        self.slot_bytes = len(_KEYS) * self.key_bytes + self.aux_bytes
+        self.slot_bytes = sum(self.key_bytes) + self.aux_bytes
         nbytes = SLOTS * self.slot_bytes
         # Never freed (the ring lives as long as the stage).
         ptr = HipRuntime().allocate_uncached(nbytes, _HIP_DEVICE_MALLOC_DEFAULT)
@@ -215,7 +240,9 @@ class PPIpcReceiver(_End):
                 "handle": get_ipc_handle(base),
                 "offset": ptr - base,
                 "slot_bytes": self.slot_bytes,
+                "keys": [k for k, _ in self.layout],
                 "key_bytes": self.key_bytes,
+                "key_offs": self.key_offs,
                 "aux_bytes": self.aux_bytes,
             },
             self.src,
@@ -245,8 +272,8 @@ class PPIpcReceiver(_End):
         self.ready.wait(k, meta["ready"], torch.cuda.current_stream())
         # Local copies: the model faulted reading the ring slots directly.
         tensors = {
-            key: self._view(k, j * self.key_bytes, rows, self.hidden).clone()
-            for j, key in enumerate(_KEYS)
+            key: self._view(k, off, rows, math.prod(sh)).clone().view(rows, *sh)
+            for (key, sh), off in zip(self.layout, self.key_offs)
         }
         aux = None
         if meta["aux_cols"]:
@@ -264,7 +291,7 @@ class PPIpcReceiver(_End):
         k, rows, aux, handle = self._aux
         self._aux = None
         self.aux_ready.wait(k, handle, torch.cuda.current_stream())
-        aux.copy_(self._view(k, len(_KEYS) * self.key_bytes, rows, self.aux_cols))
+        aux.copy_(self._view(k, sum(self.key_bytes), rows, self.aux_cols))
         self._release(k)
 
     def _release(self, k: int) -> None:
@@ -290,7 +317,8 @@ class PPIpcSender(_End):
         theirs = _recv_obj(self.dst, self.group)
         self.remote = open_ipc_handle(theirs["handle"]) + theirs["offset"]
         self.slot_bytes = theirs["slot_bytes"]
-        self.key_bytes, self.aux_bytes = theirs["key_bytes"], theirs["aux_bytes"]
+        self.keys, self.key_bytes = theirs["keys"], theirs["key_bytes"]
+        self.key_offs, self.aux_bytes = theirs["key_offs"], theirs["aux_bytes"]
         self.retired = _Retired()
         self.consumed = _Opened(self.device, self.retired)
         self.ready = _Rotating(self.retired)
@@ -330,13 +358,13 @@ class PPIpcSender(_End):
             self.consumed.wait(k, ack["consumed"], self.stream)
         self.stream.wait_stream(torch.cuda.current_stream())
         slot = self.remote + k * self.slot_bytes
-        for j, key in enumerate(_KEYS):
-            self._copy(slot + j * self.key_bytes, it.tensors[key], self.key_bytes)
+        for key, off, nb in zip(self.keys, self.key_offs, self.key_bytes):
+            self._copy(slot + off, it.tensors[key], nb)
         ready = self.ready.record(k, self.stream)
         aux_ready, aux_cols = None, 0
         if aux is not None:
             aux_cols = aux.shape[1]
-            self._copy(slot + len(_KEYS) * self.key_bytes, aux, self.aux_bytes)
+            self._copy(slot + sum(self.key_bytes), aux, self.aux_bytes)
             aux_ready = self.aux_ready.record(k, self.stream)
         self.sent += 1
         meta = {
