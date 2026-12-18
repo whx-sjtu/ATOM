@@ -1175,6 +1175,25 @@ class Scheduler:
             config.speculative_config.use_dspark()
         )
         pp_size = getattr(config, "pipeline_parallel_size", 1)
+        # ATOM_PP_ADAPTIVE_BUDGET=lo,div (PP only): see `_pp_adaptive_tokens`.
+        import os as _os
+
+        _spec = _os.environ.get("ATOM_PP_ADAPTIVE_BUDGET", "")
+        self._pp_adapt = (
+            tuple(int(x) for x in _spec.split(",")) if _spec and pp_size > 1 else None
+        )
+        self._pp_adapt_ema = None
+        self._pp_adapt_ns, self._pp_adapt_t = (
+            0.0,
+            0.0,
+        )  # decaying max of the lane count, its time
+        self._pp_adapt_hist = Counter()
+        if self._pp_adapt is not None:
+            logger.info(
+                "[pp-adapt] on: lo=%d div=%d cap=%d",
+                *self._pp_adapt,
+                config.max_num_batched_tokens,
+            )
         # Positions past `len(seq)` each forward's draft round writes KV to.
         # Allocated before the forward, with the step's own blocks: see
         # `draft_kv_lookahead` for the arithmetic and what an unallocated one
@@ -1497,6 +1516,34 @@ class Scheduler:
         ):
             return False
         return self._unschedulable_reason(seq) is None
+
+    def _pp_adaptive_tokens(self, cap: int) -> int:
+        """This pass's token budget under ATOM_PP_ADAPTIVE_BUDGET=lo,div: about 1/div of the
+        running + waiting requests (producer: all prefill) x their EMA new tokens, within [lo, cap], rounded up to a power of two. A shallow queue then still makes
+        enough passes to keep every pipeline stage busy; a deep one gets full passes. Waiting
+        heads count the EMA of new tokens seen at admission, since their prefix hit is unknown
+        until then (before any admission: `cap` each)."""
+        lo, div = self._pp_adapt
+        n = len(self.running)  # producer: every running request is unfinished prefill
+        n += sum(1 for _ in self._waiting_prefills())
+        now = time.monotonic()
+        n = max(n, self._pp_adapt_ns * math.exp(self._pp_adapt_t - now))  # tau 1 s
+        self._pp_adapt_ns, self._pp_adapt_t = n, now
+        ema = self._pp_adapt_ema
+        pending = int(n * (cap if ema is None else ema))
+        tok = -(-max(pending, 0) // div)
+        tok = (
+            1 << max(tok - 1, 0).bit_length()
+        )  # power of two: the M the GEMM tables are tuned at
+        tok = min(cap, max(min(lo, cap), tok))
+        h = self._pp_adapt_hist
+        h[tok] += 1
+        if sum(h.values()) >= 200:
+            logger.info(
+                "[pp-adapt] budgets over 200 passes: %s", dict(sorted(h.items()))
+            )
+            h.clear()
+        return tok
 
     def _waiting_prefills(self):
         for seq in self.waiting:
@@ -3120,6 +3167,8 @@ class Scheduler:
         # Prefill and its probes share the tick's token and KV reservation.
         # The 1/8 prefill floor can truncate decode; FCFS tails wait until
         # preceding requests finish or the prefill demand falls.
+        if self._pp_adapt is not None and limits.tokens > 0:
+            limits = limits._replace(tokens=self._pp_adaptive_tokens(limits.tokens))
         prefill_budget = limits.tokens
 
         # ---- Phase 1: resume partial prefills from running ----
@@ -4930,6 +4979,10 @@ class Scheduler:
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
+        if self._pp_adapt is not None:  # new tokens at admission, prefix hit known now
+            new = seq.num_tokens - seq.num_cached_tokens
+            e = self._pp_adapt_ema
+            self._pp_adapt_ema = new if e is None else 0.8 * e + 0.2 * new
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
