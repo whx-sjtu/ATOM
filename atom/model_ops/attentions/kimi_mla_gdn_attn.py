@@ -3,6 +3,7 @@
 
 import functools
 import math
+import os
 
 import numpy as np
 import torch
@@ -118,7 +119,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             problems.append("no PAGE checkpoints (RapidServe)")
         if self.slots_per_req() != 1:
             problems.append(f"{self.slots_per_req()} state slots per request")
-        if cfg.pipeline_parallel_size != 1:
+        # ATOM_BENCH_DSPARK_RING_PP=1 (benchmark only): measure a PP prefill stage's draft cost; the ring's
+        # checkpoint/restore and verify paths under PP are not covered.
+        if cfg.pipeline_parallel_size != 1 and os.environ.get("ATOM_BENCH_DSPARK_RING_PP", "0") != "1":
             problems.append(f"PP {cfg.pipeline_parallel_size}")
         if cfg.prefill_context_parallel_size != 1:
             problems.append(f"PCP {cfg.prefill_context_parallel_size}")
