@@ -34,6 +34,7 @@ from atom.distributed.dcp_utils import get_dcp_group
 from atom.utils import forward_context
 from atom.utils.region_graph import eager_region
 
+from . import ext_kernels
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
 
@@ -284,10 +285,30 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
         # keys) stays empty.
         starts = (keys.row_starts[lo:hi] - p.key_base).clamp_min_(0)
         ends = starts + rows.row_ends[lo:hi]
+        sample, pending = None, []
         for first, end in p.bands:
             span, local = slice(first, end), slice(first - lo, end - lo)
             offsets = rows.packed_offsets[span]
-            fp8_mqa_logits(
+            fused = ext_kernels.idx  # opt-in: long-row bands without the logits plane
+            if (
+                fused is not None
+                and not stable
+                and topk == 2048
+                and fused.wants(
+                    query[span], k_fp8, k_scale, weights[span], end - first,
+                    scores.numel(), rows.width,
+                )  # fmt: skip
+            ):
+                if sample is None:
+                    sample = fused.sample_keys(k_fp8, k_scale, starts, ends)
+                fused.band_topk(
+                    query[span], k_fp8, k_scale, weights[span], starts[local],
+                    ends[local], rows.row_ends[span], out[span], rows.width,
+                    sample, local, k=topk, plane=scores, offsets=offsets,
+                    pending=pending,
+                )  # fmt: skip
+                continue
+            (ext_kernels.mqa or fp8_mqa_logits)(
                 Q=query[span],
                 KV=k_fp8,
                 kv_scales=k_scale,
@@ -314,6 +335,8 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
                 plane_width=rows.width,
                 max_row_len=rows.width,
             )
+        if pending:  # fused bands' rows it could not vouch for, by the plane path (before the keys change)
+            ext_kernels.idx.finish(pending)
         if p.world > 1:
             _all_gather_slot(
                 out[p.row_base :], p.stride, p.rank, p.world, get_dcp_group()
