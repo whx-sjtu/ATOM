@@ -7,7 +7,7 @@ import os
 
 import numpy as np
 import torch
-from aiter.dist.parallel_state import get_tp_group
+from aiter.dist.parallel_state import get_pp_group, get_tp_group
 
 from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -68,6 +68,14 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
     def __init__(self, model_runner):
         ring = dspark_window_ring(model_runner.config)
+        # Under PP only the last stage builds the draft, which alone writes and reads its ring.
+        # ATOM_BENCH_RING_ALL_STAGES=1 (benchmark only): every stage keeps it, as before, for an A/B.
+        if (
+            ring is not None
+            and not get_pp_group().is_last_rank
+            and os.environ.get("ATOM_BENCH_RING_ALL_STAGES", "0") != "1"
+        ):
+            ring = None
         if ring is not None:
             self.window_ring = ring
             self.ring_planner = WindowRingPlanner(ring)
