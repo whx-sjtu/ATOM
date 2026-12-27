@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import logging
 from collections import OrderedDict, deque
 from collections.abc import Hashable, Iterator, Mapping
@@ -1470,7 +1471,13 @@ class PagedStateCheckpointCoordinator:
             return False
         self._resumed_from[id(seq)] = h
         predecessor = self.store.take_predecessor(h)
-        if predecessor not in (-1, h) and self.store.demote(predecessor):
+        # ATOM_BENCH_KEEP_PREDECESSOR=1 (benchmark only): keep a restored image's predecessor at its LRU place, so a
+        # prefill benchmark's chained warm-up anchors survive until their measured requests restore them.
+        if (
+            predecessor not in (-1, h)
+            and os.environ.get("ATOM_BENCH_KEEP_PREDECESSOR", "0") != "1"
+            and self.store.demote(predecessor)
+        ):
             self.checkpoints_demoted += 1
         return True
 
