@@ -2159,7 +2159,10 @@ class KimiKDAAttention(nn.Module):
             and self.o_norm.quant_type is None
             and self._kda_gate_lower_bound is not None
             and (k31_ckpt is None or "kda_tokens" not in k31_ckpt)
-            and cache.k_cache.size(1) == 3
+            # A speculating pool's conv window is kernel - 1 + num_spec rows wide; a prefill reads and writes its
+            # first kernel - 1 (as the stock causal_conv1d_fn does) and the k31 conv addresses rows by stride.
+            and cache.k_cache.size(1) >= 3
+            and kda_metadata.num_spec_decodes == 0
         ):
             # K3.1 P kernels (atom/model_ops/k31_kern.py): conv, K1, K2 and o_norm in one call, states in place.
             qsl_cpu = getattr(kda_metadata, "_k31_qsl_cpu", None)
