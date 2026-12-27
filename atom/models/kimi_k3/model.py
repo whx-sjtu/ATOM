@@ -395,22 +395,6 @@ class KimiMLP(nn.Module):
         x_scale = None
         if isinstance(x, tuple):
             x, x_scale = x
-        # A 32K-token PP pass makes the dense layer's gate_up output (rows x 2 x
-        # 33792) pass 2^31 elements, past the int32 offsets of its kernels (GPU
-        # memory access fault). Rows are independent, so row chunks are exact.
-        step = (2**31 - 1) // self.gate_up_proj.weight.shape[0]
-        if x.shape[0] > step:
-            return torch.cat(
-                [
-                    self._forward(
-                        x[i : i + step], None if x_scale is None else x_scale[i : i + step]
-                    )
-                    for i in range(0, x.shape[0], step)
-                ]
-            )
-        return self._forward(x, x_scale)
-
-    def _forward(self, x: torch.Tensor, x_scale) -> torch.Tensor:
         # act_fn always returns (activation, scale): (fp8, scale) when it fused the
         # down_proj activation quant, else (bf16, None) so down_proj self-quantizes.
         act, act_scale = self.act_fn(self.gate_up_proj(x, x_scale))
