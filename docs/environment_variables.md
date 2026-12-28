@@ -389,7 +389,7 @@ that ever changes, so a fusion left inert by an unrecognised layout says so.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_TOOL_CALL_GRAMMAR** | bool | 0 (false) | `1`: on a chat request that declares tools and sets no `response_format`, hold each tool call to its tool's schema when the tool parser declares a grammar for its format (Kimi-K3: a call cannot close before its required arguments). Needs the `atom[structured-output]` extra. Where it cannot apply -- extra not installed, P/D, relaxed MTP, custom stop strings, speculative logprobs, a schema that fails the structured-output safety checks, or a grammar that fails to prepare -- the output stays unconstrained. Off by default: every constrained request computes a CPU token mask per decode position. |
+| **ATOM_TOOL_CALL_GRAMMAR** | bool | 0 (false) | `1`: on a Chat, Responses or Messages request that declares tools and sets no response format (`response_format` / `text.format`), hold each tool call to its tool's schema when the parser declares a grammar for its format (Kimi-K3). Needs the `atom[structured-output]` extra. Ordinary stop strings end the answer before the calls and leave them constrained. A missing backend, P/D, pipeline parallelism, relaxed MTP, image input, engine stops containing special tokens, speculative logprobs, unsafe schemas or grammar preparation failures can leave calls unconstrained. A missing backend or incompatible execution option logs a warning once per reason; invalid request schemas or choices log at debug. Grammar decode errors fail the request (an error event on a stream). Off by default: each constrained request computes a CPU token mask per decode position. |
 
 ## API image input
 

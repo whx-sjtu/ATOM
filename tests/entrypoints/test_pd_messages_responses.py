@@ -46,6 +46,10 @@ class _FinishedCollector:
 
 @pytest.fixture
 def server(monkeypatch):
+    return stub_engine(monkeypatch)
+
+
+def stub_engine(monkeypatch):
     """Stub the engine and record what each endpoint hands to it."""
     calls = SimpleNamespace(generate=[], setup=[], template="<rendered prompt>")
 
@@ -111,12 +115,16 @@ def _messages(**kwargs):
 
 
 def _responses(body):
+    return _post("/v1/responses", body)
+
+
+def _post(path, body):
     async def post():
         transport = httpx.ASGITransport(app=api_server.app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test"
         ) as client:
-            return await client.post("/v1/responses", json=body)
+            return await client.post(path, json=body)
 
     return asyncio.run(post())
 
