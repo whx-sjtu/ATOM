@@ -2283,6 +2283,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_IPC_SLOTS": lambda: (
         _optional_int_env("ATOM_PP_IPC_SLOTS", min_value=2) or 3
     ),
+    # With ATOM_PP_IPC_FLAGS: a sender waits for room in the next stage's ring on
+    # the GPU, not with its CPU for the next stage's host (`pp_ipc.PPIpcSender.send`).
+    # Off; ignored (with a warning) without the flags.
+    "ATOM_PP_IPC_GPU_CREDIT": lambda: _flag_env("ATOM_PP_IPC_GPU_CREDIT"),
+    # Debug for ATOM_PP_IPC_GPU_CREDIT: read each consumed flag back after the
+    # wait on it and fail if it is not the number waited for. Off.
+    "ATOM_PP_IPC_CREDIT_CHECK": lambda: _flag_env("ATOM_PP_IPC_CREDIT_CHECK"),
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the

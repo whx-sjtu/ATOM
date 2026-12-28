@@ -3,7 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The IPC PP boundary (`atom.distributed.pp_ipc`) between two processes on one
 or two GPUs: bit-exact transfers, and replaced events destroyed, not piled up; with
-flags in device memory no event at all."""
+flags in device memory no event at all; with ATOM_PP_IPC_GPU_CREDIT (and its check
+of every release against the sender's wait) the same transfers, the sender's CPU
+never waiting for the receiver."""
 
 import importlib
 import os
@@ -123,6 +125,7 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     assert isinstance(end.ready, pp_ipc._Flags) == pp_ipc.envs.ATOM_PP_IPC_FLAGS
     line = (
         f"rank={rank} transfers={n_transfers} bad={int(bad)} created={created} "
+        f"credit={int(end.gpu_credit)} "
         f"max_retired={max_retired} hip_maps={'/'.join(map(str, maps))} "
         f"shm_hip={shm0[0]}->{shm1[0]}->{shm2[0]} "
         f"tmp_event={shm0[1]}->{shm1[1]} elapsed={elapsed:.2f}s\n"
@@ -133,8 +136,9 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("flags", [False, True])
-def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags):
+@pytest.mark.parametrize("mode", ["events", "flags", "credit"])
+def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, mode):
+    flags, credit = mode != "events", mode == "credit"
     n = int(os.environ.get("PP_IPC_RING_TRANSFERS", "1500"))
     result = tmp_path / "result.txt"
     proc = subprocess.run(
@@ -143,7 +147,12 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags)
         text=True,
         timeout=600 + n // 500,
         check=False,
-        env={**os.environ, "ATOM_PP_IPC_FLAGS": str(int(flags))},
+        env={
+            **os.environ,
+            "ATOM_PP_IPC_FLAGS": str(int(flags)),
+            "ATOM_PP_IPC_GPU_CREDIT": str(int(credit)),
+            "ATOM_PP_IPC_CREDIT_CHECK": str(int(credit)),
+        },
     )
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     lines = result.read_text().splitlines()
@@ -152,6 +161,7 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags)
     for line in lines:
         fields = dict(kv.split("=", 1) for kv in line.split())
         assert fields["bad"] == "0", line
+        assert fields["credit"] == str(int(credit)), line
         if flags:  # no event, so no page of /dev/shm registered with the GPU
             assert fields["created"] == fields["max_retired"] == "0", line
             assert set(fields["hip_maps"].split("/")) == {"0"}, line

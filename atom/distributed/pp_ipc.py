@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """PP stage boundary over HIP IPC (``ATOM_PP_IPC``): the sender copies its outputs into
 the receiver's ring on a copy stream, ordered by interprocess events or, with
-``ATOM_PP_IPC_FLAGS``, by flags in device memory (`PPIpcSender.send`).
+``ATOM_PP_IPC_FLAGS``, by flags in device memory (`PPIpcSender.send`). With the flags,
+``ATOM_PP_IPC_GPU_CREDIT`` has the sender wait for ring room on the GPU, not its CPU.
 """
 
 from __future__ import annotations
@@ -12,6 +13,9 @@ import ctypes
 import logging
 import math
 import pickle
+import threading
+import time
+from collections import deque
 
 import torch
 
@@ -20,9 +24,14 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
+_HIP_MEMCPY_DEVICE_TO_HOST = 2
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 _HIP_DEVICE_MALLOC_DEFAULT = 0x0
 SLOTS = envs.ATOM_PP_IPC_SLOTS  # 3 unless ATOM_PP_IPC_SLOTS says otherwise (>= 2)
+# ATOM_PP_IPC_GPU_CREDIT: a GPU-side wait for ring room open this long is logged.
+_WATCHDOG_S = 5.0
+# ATOM_PP_IPC_CREDIT_CHECK: slot messages the sender checks this many sends late.
+_CHECK_LAG = 2
 _BANK_KEY = "block_residual"
 # Records per interprocess event before it is replaced (fails at 33).
 EVENT_USES = 16
@@ -246,10 +255,23 @@ class _Flags:
             raise RuntimeError(f"hipStreamWaitValue32 on a PP IPC flag: {err}")
 
 
+def _gpu_credit(flags) -> bool:
+    """``ATOM_PP_IPC_GPU_CREDIT``, which needs the flags: with interprocess events
+    the slot message the sender's CPU waits for carries the next event's handle."""
+    if not envs.ATOM_PP_IPC_GPU_CREDIT:
+        return False
+    if flags is None:
+        logger.warning("ATOM_PP_IPC_GPU_CREDIT needs ATOM_PP_IPC_FLAGS=1: ignored")
+        return False
+    return True
+
+
 # ---- the two ends -------------------------------------------------------------
 
 
 class _End:
+    gpu_credit = False  # ATOM_PP_IPC_GPU_CREDIT in effect (`_gpu_credit`)
+
     def close(self) -> None:
         """Graceful exit: destroy every interprocess event, so HIP removes
         their /dev/shm segments (a killed process leaves its live ones)."""
@@ -334,6 +356,7 @@ class PPIpcReceiver(_End):
             self.ready, self.aux_ready, self.consumed = (
                 _Flags(hip, at, kind) for kind in _FLAG_KINDS
             )
+        self.gpu_credit = _gpu_credit(flags)
         self._aux = None  # (slot, rows, aux tensor, aux_ready handle)
         logger.info(
             f"PP IPC receiver: {SLOTS} slots x {self.slot_bytes / 2**20:.0f} MiB"
@@ -394,6 +417,12 @@ class PPIpcReceiver(_End):
         """Every copy out of slot k is enqueued: hand it back to the sender."""
         handle = self.consumed.record(k, torch.cuda.current_stream())
         meta = {"slot": k, "consumed": handle}
+        if self.gpu_credit:
+            # The sender waits for the flag on the GPU; the message only serves
+            # ATOM_PP_IPC_CREDIT_CHECK, with the number this release wrote.
+            if not envs.ATOM_PP_IPC_CREDIT_CHECK:
+                return
+            meta["seq"] = self.consumed.seq[k]
         _send_obj(meta, self.src, self.group, blocking=False)
 
 
@@ -426,11 +455,66 @@ class PPIpcSender(_End):
             self.ready, self.aux_ready, self.consumed = (
                 _Flags(self.hip, at, kind) for kind in _FLAG_KINDS
             )
+        self._init_credit(_gpu_credit(flags))
         # High priority: its own hardware queue, so the copy's completion
         # barrier never sits in front of the next forward's kernels.
         self.stream = torch.cuda.Stream(self.device, priority=-1)
         self.sent = 0
-        logger.info("PP IPC sender ready")
+        logger.info(
+            "PP IPC sender ready"
+            + (", waits for ring room on the GPU" if self.gpu_credit else "")
+        )
+
+    def _init_credit(self, on: bool) -> None:
+        self.gpu_credit = on
+        self._last_credit = None  # where the previous send's slot was free
+        # The copy stream's open waits for ring room: (since, slot, number, event).
+        self._waits: deque = deque(maxlen=SLOTS + 2)
+        # ATOM_PP_IPC_CREDIT_CHECK: (slot, number) waited, checked _CHECK_LAG late.
+        self._checks: deque | None = (
+            deque() if on and envs.ATOM_PP_IPC_CREDIT_CHECK else None
+        )
+        self._watchdog = None
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        super().close()
+
+    def _watch(self) -> None:
+        """Log a GPU-side wait for ring room still open after _WATCHDOG_S, with
+        its slot, the number waited for and what the flag holds: without it a
+        hang on the GPU leaves nothing to look at."""
+        torch.cuda.set_device(self.device)
+        stream = torch.cuda.Stream(self.device)
+        val = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        reported = None
+        while not self._closed:
+            time.sleep(1.0)
+            now = time.monotonic()
+            stuck = next((w for w in list(self._waits) if not w[3].query()), None)
+            if stuck is None or stuck is reported or now - stuck[0] < _WATCHDOG_S:
+                continue
+            reported = stuck
+            since, k, seq, _ = stuck
+            read = torch.cuda.Event()
+            self.hip.hipMemcpyAsync(
+                ctypes.c_void_p(val.data_ptr()),
+                ctypes.c_void_p(self.consumed.at[k]),
+                ctypes.c_size_t(4),
+                _HIP_MEMCPY_DEVICE_TO_HOST,
+                ctypes.c_void_p(stream.cuda_stream),
+            )
+            read.record(stream)
+            deadline = time.monotonic() + 1.0
+            while not read.query() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            logger.warning(
+                f"PP IPC sender: the copy stream has waited {now - since:.0f} s for "
+                f"slot {k}'s consumed flag to reach {seq}; it holds "
+                f"{int(val[0]) if read.query() else 'unreadable'}; "
+                f"{self.sent} sends so far"
+            )
 
     def _copy(self, dst: int, t: torch.Tensor, limit: int) -> None:
         assert t.is_contiguous(), "PP IPC sends contiguous tensors"
@@ -456,9 +540,26 @@ class PPIpcSender(_End):
         self.retired.reap()
         k = self.sent % SLOTS
         if self.sent >= SLOTS:
-            ack = _recv_obj(self.dst, self.group)
-            assert ack["slot"] == k, (ack, k)
-            self.consumed.wait(k, ack["consumed"], self.stream)
+            if self.gpu_credit:
+                self.consumed.wait(k, None, self.stream)
+                self._check_slot(k)
+            else:
+                ack = _recv_obj(self.dst, self.group)
+                assert ack["slot"] == k, (ack, k)
+                self.consumed.wait(k, ack["consumed"], self.stream)
+        credit = None
+        if self.gpu_credit:
+            # Slot k is free from here on the copy stream, before it waits for
+            # this forward: the forward after the next one waits for this point.
+            credit = torch.cuda.Event()
+            credit.record(self.stream)
+            if self.sent >= SLOTS:
+                self._waits.append((time.monotonic(), k, self.consumed.seq[k], credit))
+                if self._watchdog is None:
+                    self._watchdog = threading.Thread(
+                        target=self._watch, name="pp-ipc-credit-watchdog", daemon=True
+                    )
+                    self._watchdog.start()
         self.stream.wait_stream(torch.cuda.current_stream())
         slot = self.remote + k * self.slot_bytes
         for key, off, nb in zip(self.keys, self.key_offs, self.key_bytes):
@@ -478,3 +579,27 @@ class PPIpcSender(_End):
             "aux_cols": aux_cols,
         }
         _send_obj(meta, self.dst, self.group, blocking=False)
+        if self.gpu_credit:
+            # The next forward starts on the GPU once the slot of the send before
+            # this one is free: the bound the CPU's wait for the next stage's
+            # message gives under ATOM_PP_LAUNCH_LEAD=1, without the hop through
+            # that stage's host (the copy of this send waits for its own slot).
+            if self._last_credit is not None:
+                torch.cuda.current_stream().wait_event(self._last_credit)
+            self._last_credit = credit
+
+    def _check_slot(self, k: int) -> None:
+        """ATOM_PP_IPC_CREDIT_CHECK: the receiver's slot messages, in order and
+        _CHECK_LAG sends late, must name the slot and number each wait used."""
+        if self._checks is None:
+            return
+        self._checks.append((k, self.consumed.seq[k]))
+        while len(self._checks) > _CHECK_LAG:
+            want = self._checks.popleft()
+            ack = _recv_obj(self.dst, self.group)
+            got = (ack["slot"], ack.get("seq"))
+            if got != want:
+                raise RuntimeError(
+                    f"PP IPC credit check: the receiver released (slot, number) {got} "
+                    f"where the sender waited for {want}: the ends' counts differ"
+                )
