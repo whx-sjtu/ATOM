@@ -2270,6 +2270,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_LAUNCH_LEAD": lambda: (
         _optional_int_env("ATOM_PP_LAUNCH_LEAD", min_value=0) or 0
     ),
+    # Kimi-K3 pipeline stages: pad a stage's PAGE block up to this many bytes
+    # with a region only state checkpoint images use, so a stage with few MLA
+    # layers stops setting the joint units a checkpoint takes. 0: no padding.
+    "ATOM_PP_CKPT_PAGE_UNIT_BYTES": lambda: (
+        _optional_int_env("ATOM_PP_CKPT_PAGE_UNIT_BYTES", min_value=0) or 0
+    ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import logging
 import math
 
 import numpy as np
@@ -36,6 +37,8 @@ from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool, state_pool
 from .token_layout.slots import slot_mapping
 from .triton_mla import TritonMLAMetadataBuilder
 
+logger = logging.getLogger("atom")
+
 # A scratch slot is held from scheduling until the batch after its forward has
 # issued the store, so two steps' checkpoints are out at once.
 # This adds room for two targets per step, not two prefills: one prefill can
@@ -65,6 +68,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     # host-side planner; None without that draft (`dspark_window_ring`).
     window_ring = None
     ring_planner = None
+    # `[1, blocks, pad]` bytes per block only checkpoint images use
+    # (`_ckpt_pad_bytes`); None without the pad.
+    ckpt_pad = None
 
     def __init__(self, model_runner):
         ring = dspark_window_ring(model_runner.config)
@@ -722,9 +728,36 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         return False
 
     def sub_pool_specs(self) -> list[SubPoolSpec]:
-        """MLA paged KV for the full-attention layers, plus the KDA/GDN
-        per-request state pool (`GDNStateMixin.state_spec`)."""
-        return [page_pool(self._declare_kv_pool().entry_bytes), self.state_spec()]
+        """MLA paged KV for the full-attention layers (and the checkpoint-only
+        pad, `_ckpt_pad_bytes`), plus the KDA/GDN per-request state pool
+        (`GDNStateMixin.state_spec`)."""
+        kv = self._declare_kv_pool().entry_bytes
+        return [page_pool(kv + self._ckpt_pad_bytes(kv)), self.state_spec()]
+
+    def _ckpt_pad_bytes(self, kv_entry_bytes: int) -> int:
+        """Bytes a PAGE block holds past its MLA rows for checkpoint images
+        alone (`ATOM_PP_CKPT_PAGE_UNIT_BYTES`); 0 when off.
+
+        Under PP every stage takes the joint unit count, the largest any stage
+        needs, and a stage with few MLA layers for its KDA layers has a small
+        block and needs the most: Kimi-K3.1 PP8's pp0 (9 KDA, 2 MLA) needs 712
+        units of 82,432 B where pp2-pp6 need 475 of 123,648. Padding pp0's
+        block to 123,648 B brings it to 475 at the cost of pp0 memory, which it
+        has spare: the last stage sets the block count. Only the unit grows;
+        the MLA rows and every KV view stay as they are.
+        """
+        target = envs.ATOM_PP_CKPT_PAGE_UNIT_BYTES
+        if (
+            not target
+            or self.model_runner.config.pipeline_parallel_size <= 1
+            or not self._uses_paged_checkpoints()
+        ):
+            return 0
+        return max(0, target - kv_entry_bytes)
+
+    def paged_pool_bytes(self, blocks: int) -> int:
+        kv = self._declare_kv_pool()
+        return kv.pool_bytes(blocks) + blocks * self._ckpt_pad_bytes(kv.entry_bytes)
 
     def _aligned_index_dim(self) -> int:
         """Indexer entry width, padded to 16B so inductor sees aligned rows."""
@@ -927,6 +960,22 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         self.num_blocks = blocks * self.block_ratio
         runner = self.model_runner
         self.kv_pool = self._declare_kv_pool()
+        pad = self._ckpt_pad_bytes(self.kv_pool.entry_bytes)
+        self.ckpt_pad = None
+        if pad:
+            kv_bytes = self.kv_pool.pool_bytes(blocks)
+            # After the MLA arena, so every KV view is the one it is without it.
+            self.ckpt_pad = buf[kv_bytes : kv_bytes + blocks * pad].view(1, blocks, pad)
+            buf = buf[:kv_bytes]
+            logger.info(
+                "ATOM_PP_CKPT_PAGE_UNIT_BYTES: PAGE unit %d B = MLA %d B + "
+                "checkpoint-only pad %d B (%.2f GiB at %d blocks)",
+                self.kv_pool.entry_bytes + pad,
+                self.kv_pool.entry_bytes,
+                pad,
+                blocks * pad / (1 << 30),
+                blocks,
+            )
         self.kv_pool.allocate(blocks, runner.device, buf=buf)
         out: dict = {}
         if runner.has_mla_indexer:
@@ -942,17 +991,26 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         return out
 
     def _page_unit_index_cache(self) -> tuple[torch.Tensor, ...]:
-        """The indexer planes a PAGE unit owns, including FP4 scales.
+        """The indexer planes a PAGE unit owns, including FP4 scales, then the
+        checkpoint-only pad (`ckpt_pad`), which has an index plane's
+        `[layers, blocks, bytes]` shape and so is walked the same way.
 
         Read through the same predicate `sub_pool_specs` prices with, so the
         two cannot disagree: a unit owns index-cache bytes exactly when the
         pool was priced with them.
         """
-        if not self.model_runner.has_mla_indexer or self.kv_pool.index is None:
-            return ()
-        return tuple(
-            self.kv_pool.index.view(field.name) for field in self.kv_pool.index.fields
-        )
+        planes: tuple[torch.Tensor, ...] = ()
+        if self.model_runner.has_mla_indexer and self.kv_pool.index is not None:
+            planes = tuple(
+                self.kv_pool.index.view(field.name)
+                for field in self.kv_pool.index.fields
+            )
+        return planes if self.ckpt_pad is None else (*planes, self.ckpt_pad)
+
+    def release_kv_pools(self) -> None:
+        # The pad is a view of the paged buffer: holding it would keep it alive.
+        self.ckpt_pad = None
+        super().release_kv_pools()
 
     def build_kv_cache_tensor(self, module):
         from atom.config import KVCacheTensor
