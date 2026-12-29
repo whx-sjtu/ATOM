@@ -474,7 +474,18 @@ def _score_launches(query, weights, cache, rows, weight_scale, out) -> bool:
         return False
     for args, host in calls:
         prefill_topk_fp4.topk_prefill_fp4(*args, **host)
+    if not _FUSED_SEEN:  # measurement only: proof in the server log that the fused path ran
+        _FUSED_SEEN.append(1)
+        logging.getLogger("atom").warning(
+            "[fused-topk] prefill_topk_fp4 took a step: %d rows, %d launches, width %d",
+            out.shape[0],
+            len(calls),
+            rows.width,
+        )
     return True
+
+
+_FUSED_SEEN: list = []
 
 
 def _sampled_topk_paged(scores, group, row_ends, out, topk) -> bool:
