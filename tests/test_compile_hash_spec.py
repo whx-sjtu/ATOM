@@ -94,3 +94,13 @@ def test_the_sums_of_the_residual_banks_key_the_compile_cache(monkeypatch):
     off = _hash()
     monkeypatch.setenv("ATOM_KIMI_K3_RES_BANKS", "1")
     assert _hash() != off
+
+
+def test_the_block_major_bank_keys_the_compile_cache(monkeypatch):
+    """The bank a stage receives is another graph input; off, the key is the old one."""
+    monkeypatch.delenv("ATOM_PP_BANK_BLOCK_MAJOR", raising=False)
+    off = _hash()
+    monkeypatch.setenv("ATOM_PP_BANK_BLOCK_MAJOR", "0")
+    assert _hash() == off
+    monkeypatch.setenv("ATOM_PP_BANK_BLOCK_MAJOR", "1")
+    assert _hash() != off

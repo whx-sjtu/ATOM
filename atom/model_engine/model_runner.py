@@ -176,6 +176,7 @@ from atom.utils import (
     get_hf_text_config,
     init_exit_handler,
     resolve_obj_by_qualname,
+    runtime_peak,
     torch_reserved_cap,
     worker_process_name,
 )
@@ -3209,6 +3210,7 @@ class ModelRunner:
             and torch.distributed.get_world_size() > 1
         ):
             kv_ready_barrier(get_world_group().cpu_group)
+        runtime_peak.start()
         return True
 
     def _local_tbo_eligibility(
@@ -4762,6 +4764,7 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    @runtime_peak.logs
     @torch_reserved_cap.gives_unused_cache_back
     @_profile_runner_stage
     @torch.inference_mode()
