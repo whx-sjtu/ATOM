@@ -116,3 +116,23 @@ def test_a_later_stage_empties_the_received_container(monkeypatch):
         assert (len(received.tensors) == 0) == (lean == "1")
     for key in ("hidden_states", "block_residual"):
         assert torch.equal(outs["0"].tensors[key], outs["1"].tensors[key])
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_a_row_sharded_or_attention_half_layer_keeps_post_attention(half):
+    """A row-sharded MoE layer reduces o_proj's partial in `_post_attention`, and an
+    attention half builds no MLP site: the carry path must leave both to it."""
+    layer, calls = _layer([], []), []
+    if half:
+        layer.has_mlp = False
+        del layer.mlp_attn_res
+    else:
+        layer.post_attention_op = True
+
+    def post(attn_out, prefix, bank):
+        calls.append(attn_out)
+        return prefix, attn_out, None
+
+    layer._post_attention = post
+    layer.forward(None, None, None, carry=_stream(3))
+    assert len(calls) == 1

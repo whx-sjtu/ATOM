@@ -61,7 +61,12 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     ps = importlib.import_module("aiter.dist.parallel_state")
 
     group = SimpleNamespace(
-        rank_in_group=rank, world_size=2, ranks=[0, 1], cpu_group=dist.group.WORLD
+        rank_in_group=rank,
+        world_size=2,
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
+        is_first_rank=rank == 0,
+        is_last_rank=rank == 1,
     )
     ps.get_pp_group = lambda: group
     from atom.distributed import pp_ipc
@@ -123,6 +128,7 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     assert isinstance(end.ready, pp_ipc._Flags) == pp_ipc.envs.ATOM_PP_IPC_FLAGS
     line = (
         f"rank={rank} transfers={n_transfers} bad={int(bad)} created={created} "
+        f"slots={end.slots} "
         f"max_retired={max_retired} hip_maps={'/'.join(map(str, maps))} "
         f"shm_hip={shm0[0]}->{shm1[0]}->{shm2[0]} "
         f"tmp_event={shm0[1]}->{shm1[1]} elapsed={elapsed:.2f}s\n"
@@ -133,8 +139,11 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("slots_last", ["", "1"])
 @pytest.mark.parametrize("flags", [False, True])
-def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags):
+def test_ring_transfers_bit_exact_and_replaced_events_destroyed(
+    tmp_path, flags, slots_last
+):
     n = int(os.environ.get("PP_IPC_RING_TRANSFERS", "1500"))
     result = tmp_path / "result.txt"
     proc = subprocess.run(
@@ -143,7 +152,11 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags)
         text=True,
         timeout=600 + n // 500,
         check=False,
-        env={**os.environ, "ATOM_PP_IPC_FLAGS": str(int(flags))},
+        env={
+            **os.environ,
+            "ATOM_PP_IPC_FLAGS": str(int(flags)),
+            "ATOM_PP_IPC_SLOTS_LAST": slots_last,
+        },
     )
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     lines = result.read_text().splitlines()
@@ -152,6 +165,9 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path, flags)
     for line in lines:
         fields = dict(kv.split("=", 1) for kv in line.split())
         assert fields["bad"] == "0", line
+        # the receiver (the last of the two stages) sizes the ring, the sender reads it
+        slots = slots_last or os.environ.get("ATOM_PP_IPC_SLOTS") or "3"
+        assert fields["slots"] == slots, line
         if flags:  # no event, so no page of /dev/shm registered with the GPU
             assert fields["created"] == fields["max_retired"] == "0", line
             assert set(fields["hip_maps"].split("/")) == {"0"}, line

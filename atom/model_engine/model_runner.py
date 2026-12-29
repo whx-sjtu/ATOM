@@ -176,6 +176,7 @@ from atom.utils import (
     get_hf_text_config,
     init_exit_handler,
     resolve_obj_by_qualname,
+    runtime_peak,
     torch_reserved_cap,
     worker_process_name,
 )
@@ -1154,8 +1155,6 @@ class ModelRunner:
         self._pp_ipc_rx = None
         self._pp_ipc_tx = None
         self._pp_pending_out: list = []
-        # ATOM_LOG_RUNTIME_PEAK: [allocated after the KV binding, last logged peak]
-        self._runtime_peak: list | None = None
         self.tokenID_processor = tokenIDProcessor(
             self,
             self.config.max_num_batched_tokens,
@@ -3211,29 +3210,8 @@ class ModelRunner:
             and torch.distributed.get_world_size() > 1
         ):
             kv_ready_barrier(get_world_group().cpu_group)
-        if envs.ATOM_LOG_RUNTIME_PEAK:
-            torch.cuda.reset_peak_memory_stats()
-            self._runtime_peak = [torch.cuda.memory_allocated(), 0]
+        runtime_peak.start()
         return True
-
-    def _log_runtime_peak(self) -> None:
-        """ATOM_LOG_RUNTIME_PEAK: each new activation high-water past the KV
-        binding, 256 MiB apart, beside the one the KV pool was sized at."""
-        base, logged = self._runtime_peak
-        peak = torch.cuda.max_memory_allocated() - base
-        if peak < logged + (256 << 20):
-            return
-        self._runtime_peak[1] = peak
-        free, _ = torch.cuda.mem_get_info()
-        logger.info(
-            "%s: runtime activation peak %.2f GiB (profiled %.2f GiB), torch "
-            "reserved %.2f GiB, device free %.2f GiB",
-            self.label,
-            peak / (1 << 30),
-            getattr(self, "profiled_activation_bytes", 0) / (1 << 30),
-            torch.cuda.memory_reserved() / (1 << 30),
-            free / (1 << 30),
-        )
 
     def _local_tbo_eligibility(
         self, batch: ScheduledBatch
@@ -4786,6 +4764,7 @@ class ModelRunner:
             ctx = get_forward_context().context
             ctx.target_pcp_split = bool(ctx.pcp_split) and pcp_is_enabled()
 
+    @runtime_peak.logs
     @torch_reserved_cap.gives_unused_cache_back
     @_profile_runner_stage
     @torch.inference_mode()
@@ -4816,8 +4795,6 @@ class ModelRunner:
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
-        if getattr(self, "_runtime_peak", None) is not None:
-            self._log_runtime_peak()
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()

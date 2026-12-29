@@ -1987,8 +1987,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_RES_BANKS": lambda: os.getenv("ATOM_KIMI_K3_RES_BANKS", "0") == "1",
     # Kimi-K3, eager: a later PP stage takes the received tensors out of their
     # container, and each layer drops the residual-stream tensors it has folded
-    # (previous prefix and pendings, attention output) before its FFN runs. Same
-    # bits; lowers the activation peak the KV pool is sized at. Off by default.
+    # (previous prefix and pendings; and, but on a row-sharded MoE layer, the
+    # attention output and its prefix) before its FFN runs. Same bits; lowers the
+    # activation peak the KV pool is sized at. Off by default.
     "ATOM_KIMI_K3_LEAN_RESIDUAL": lambda: _flag_env("ATOM_KIMI_K3_LEAN_RESIDUAL"),
     # Log each new activation high-water mark after the KV pool is bound (256 MiB
     # apart), beside the warm-up peak the pool was sized at, with torch's reserved

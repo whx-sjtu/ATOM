@@ -3733,7 +3733,7 @@ class KimiLinearModel(nn.Module):
             take = (
                 intermediate_tensors.tensors.pop
                 if lean
-                else intermediate_tensors.tensors.get
+                else intermediate_tensors.__getitem__
             )
             hidden_states = take("hidden_states")
             block_residual = self.block_bank(hidden_states, take("block_residual"))
