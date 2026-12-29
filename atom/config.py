@@ -4613,6 +4613,11 @@ class Config:
         # have without it.
         if envs.ATOM_KIMI_K3_RES_BANKS:
             factors.append("k3_res_banks")
+        # ATOM_PP_BANK_BLOCK_MAJOR lays Kimi-K3's residual bank out [blocks, T, H] and
+        # hands a stage the received bank itself: a stage's graph takes other inputs.
+        # An artifact of the other layout fails its first forward.
+        if envs.ATOM_PP_BANK_BLOCK_MAJOR:
+            factors.append("pp_bank_block_major")
         # Switches under which the traced graph calls other ops: the dense MLP's one
         # launch, the MoE front and the MLA half inside opaque ops, the SiTU gate.
         ops = (
