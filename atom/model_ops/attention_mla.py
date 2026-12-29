@@ -3022,7 +3022,10 @@ class MLAAttention(nn.Module):
                     # Hook ofp8: o leaves the kernel in fp8 with the V-up's
                     # per-128 group scales (the V-up's own quant, same bits);
                     # _v_up_proj takes the scales.
-                    kernel_o = o = torch.empty_like(o, dtype=dtypes.fp8)
+                    # The BF16 o above is never written here: freed before the FP8
+                    # one is allocated, it is not part of this layer's peak.
+                    shape, kernel_o, o = o.shape, None, None
+                    kernel_o = o = torch.empty(shape, dtype=dtypes.fp8, device=q.device)
                     o_kw["o_scale"] = self.k31_o_scale = torch.empty(
                         *o.shape[:2], 4, dtype=torch.float32, device=o.device
                     )
@@ -4286,6 +4289,9 @@ class MLAAttention(nn.Module):
                 write_slot_mapping,
                 absorb_into_q_out=absorb_into_q_out,
             )
+            # Read only by _write_q_out: q_b_proj's output dies here, not after the
+            # attention and V-up that follow.
+            q_nope = q_rope = None
             if pcp and kv_cache.numel() > 0:
                 # Complete the full k-cache: rope the gathered full k (in
                 # place) then write every real slot, overwriting the fused
