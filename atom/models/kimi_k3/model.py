@@ -3365,7 +3365,14 @@ class KimiDecoderLayer(nn.Module):
         block_residual: torch.Tensor | None = None,
         pending_add: torch.Tensor | None = None,
         pending_add2: torch.Tensor | None = None,
+        carry: list | None = None,
     ):
+        # ATOM_KIMI_K3_LEAN_RESIDUAL: the caller hands hidden_states and the
+        # pendings over in `carry`, which is emptied here, so they die once the
+        # attention site has folded them (no caller frame or call args hold them).
+        if carry is not None:
+            hidden_states, pending_add, pending_add2 = carry
+            carry.clear()
         # Both sites go through AttnRes in either mode: with residuals enabled
         # it mixes the block candidates, and without it degenerates to the
         # ordinary pre-norm residual step. input_layernorm and
@@ -3374,12 +3381,21 @@ class KimiDecoderLayer(nn.Module):
         hidden_states, prefix_sum = self.self_attention_attn_res(
             hidden_states, block_residual, pending_add, pending_add2, close_block=True
         )
+        pending_add = pending_add2 = None
 
         if self.is_linear_attn:
             hidden_states = self.self_attn(hidden_states)
         else:
             hidden_states = self.self_attn(positions, hidden_states)
 
+        if carry is not None and self.has_mlp and not self.post_attention_op:
+            # `_mlp` inline: rebinding drops the attention output and the
+            # attention site's prefix before the FFN runs.
+            hidden_states, prefix_sum = self.mlp_attn_res(
+                prefix_sum, block_residual, hidden_states
+            )
+            hidden_states, shared = self._ffn(hidden_states)
+            return prefix_sum, hidden_states, shared, block_residual
         # Replicated steps leave routed/shared adds to the next attn_res.
         # A row-sharded step returns the whole residual with real zero addends.
         prefix_sum, hidden_states, shared = self._post_attention(
@@ -3701,6 +3717,8 @@ class KimiLinearModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        # ATOM_KIMI_K3_LEAN_RESIDUAL (eager only): no reference outlives its last use.
+        lean = envs.ATOM_KIMI_K3_LEAN_RESIDUAL and not torch.compiler.is_compiling()
         if get_pp_group().is_first_rank:
             hidden_states = (
                 inputs_embeds
@@ -3710,16 +3728,28 @@ class KimiLinearModel(nn.Module):
             block_residual = self.block_bank(hidden_states)
         else:
             assert intermediate_tensors is not None
-            hidden_states = intermediate_tensors["hidden_states"]
-            block_residual = self.block_bank(
-                hidden_states, intermediate_tensors["block_residual"]
+            # Lean: taken out of the caller's container, which would otherwise
+            # keep the received copies alive through every layer.
+            take = (
+                intermediate_tensors.tensors.pop
+                if lean
+                else intermediate_tensors.tensors.get
             )
+            hidden_states = take("hidden_states")
+            block_residual = self.block_bank(hidden_states, take("block_residual"))
 
         # Each layer hands its FFN output back unapplied (pending_add), and an MoE
         # layer hands its shared-expert output back separately (pending_add2); the
         # next layer's attn_res kernel folds both into its prefix on-load.
         pending_add = pending_add2 = None
         for layer in self.layers[self.first_layer : self.end_layer]:
+            if lean and layer.has_attention:
+                carry = [hidden_states, pending_add, pending_add2]
+                hidden_states = pending_add = pending_add2 = None
+                hidden_states, pending_add, pending_add2, block_residual = layer(
+                    positions, None, block_residual, carry=carry
+                )
+                continue
             hidden_states, pending_add, pending_add2, block_residual = layer(
                 positions,
                 hidden_states,

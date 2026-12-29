@@ -1985,6 +1985,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one bank costs (model_ops/stream_gemm/res_banks.py; needs ATTN_RES_HIP). The
     # banks are mixed in another order: about 0.02 % of the BF16 outputs move by one step.
     "ATOM_KIMI_K3_RES_BANKS": lambda: os.getenv("ATOM_KIMI_K3_RES_BANKS", "0") == "1",
+    # Kimi-K3, eager: a later PP stage takes the received tensors out of their
+    # container, and each layer drops the residual-stream tensors it has folded
+    # (previous prefix and pendings, attention output) before its FFN runs. Same
+    # bits; lowers the activation peak the KV pool is sized at. Off by default.
+    "ATOM_KIMI_K3_LEAN_RESIDUAL": lambda: _flag_env("ATOM_KIMI_K3_LEAN_RESIDUAL"),
+    # Log each new activation high-water mark after the KV pool is bound (256 MiB
+    # apart), beside the warm-up peak the pool was sized at, with torch's reserved
+    # and the device's free memory. Diagnostic; off by default.
+    "ATOM_LOG_RUNTIME_PEAK": lambda: _flag_env("ATOM_LOG_RUNTIME_PEAK"),
     # Kimi-K3.1 prefill at DCP 1 (gfx950): a directory of kernels outside ATOM to run
     # in place of AITER's (`model_ops/k31_kern.py` names the modules it must hold);
     # empty (default): none. ATOM_K31_KERN: a comma list of those to bind: moe (the
@@ -2313,6 +2322,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # next stage one batch earlier.
     "ATOM_PP_IPC_SLOTS": lambda: (
         _optional_int_env("ATOM_PP_IPC_SLOTS", min_value=2) or 3
+    ),
+    # Slots of the last stage's ring, which no stage waits behind (>= 1; unset:
+    # ATOM_PP_IPC_SLOTS). With 1 the stage before copies a batch in once the last
+    # stage has copied the previous one out, at the start of its forward.
+    "ATOM_PP_IPC_SLOTS_LAST": lambda: _optional_int_env(
+        "ATOM_PP_IPC_SLOTS_LAST", min_value=1
     ),
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
