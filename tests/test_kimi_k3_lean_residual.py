@@ -92,7 +92,18 @@ def test_without_carry_the_caller_keeps_them():
     assert alive == [5]
 
 
-def test_a_later_stage_empties_the_received_container(monkeypatch):
+def _mlp_half():
+    """The MLP half a stage border inside a layer puts first on a stage
+    (ATOM_PP_MLP_SHIFT): its forward takes no carry."""
+    half = kimi.KimiMLPHalf.__new__(kimi.KimiMLPHalf)
+    torch.nn.Module.__init__(half)
+    half.mlp_attn_res, half.post_attention_op = _Site(3.0), False
+    half._ffn = lambda x: (x * 5, x * 7)
+    return half
+
+
+@pytest.mark.parametrize("half_first", [False, True])
+def test_a_later_stage_empties_the_received_container(monkeypatch, half_first):
     model = kimi.KimiLinearModel.__new__(kimi.KimiLinearModel)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(
@@ -101,7 +112,8 @@ def test_a_later_stage_empties_the_received_container(monkeypatch):
     model.start_layer = model.first_layer = 13
     model.end_layer = 15
     model._bank_block_major = False
-    model.layers = [None] * 13 + [_layer([], []), _layer([], [])]
+    first = _mlp_half() if half_first else _layer([], [])
+    model.layers = [None] * 13 + [first, _layer([], [])]
     pp = SimpleNamespace(is_first_rank=False, is_last_rank=False)
     monkeypatch.setattr(kimi, "get_pp_group", lambda: pp)
     outs = {}

@@ -174,7 +174,7 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(
             assert fields["shm_hip"] == "0->0->0", line
             continue
         # Each slot's events are replaced every EVENT_USES records ...
-        assert int(fields["created"]) > n // 16, line
+        assert int(fields["created"]) >= n // 16, line  # one slot: ceil(n / 16)
         # ... and destroyed once fenced, so few wait at a time and the
         # process maps no more event segments at the end than early on.
         assert int(fields["max_retired"]) <= 12, line
