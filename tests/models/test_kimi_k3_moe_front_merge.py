@@ -59,10 +59,11 @@ def make_block(modules, monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(kimi, "tensor_model_parallel_all_reduce", lambda x: x * 2)
-    seen, gemms = {}, []
+    seen, gemms, inputs = {}, [], []
 
     def mm(x, weight, bias=None, otype=None, out=None, **kwargs):
         gemms.append(weight)
+        inputs.append(x)
         value = F.linear(x.double(), weight.double(), bias).to(otype or x.dtype)
         return value if out is None else out.copy_(value)
 
@@ -75,6 +76,15 @@ def make_block(modules, monkeypatch):
         if hasattr(module, "tgemm"):
             monkeypatch.setattr(module, "tgemm", SimpleNamespace(mm=mm))
     monkeypatch.setattr(modules.ops, "situ_and_mul_maybe_quant", situ)
+
+    def situ_out(x, beta, linear_beta, out=None):  # ATOM_KIMI_K3_MOE_KCONCAT's call
+        return out.copy_(situ(x, beta, linear_beta)[0])
+
+    monkeypatch.setattr(modules.ops, "situ_and_mul", situ_out)
+    # aiter's HIP RMSNorm in production; the norm here is the identity `_Kernel`
+    monkeypatch.setattr(
+        kimi, "_routed_norm_into", lambda norm, x, out: out.copy_(norm(x))
+    )
 
     def make(tp=1, shared=2, latent=8, experts=6):
         group = SimpleNamespace(rank_in_group=0, world_size=tp, rank=0)
@@ -142,7 +152,12 @@ def make_block(modules, monkeypatch):
             return modules.loader.load_model(moe, "cpu-checkpoint", hf)
 
         return SimpleNamespace(
-            moe=moe, load=load, checkpoint=checkpoint, seen=seen, gemms=gemms
+            moe=moe,
+            load=load,
+            checkpoint=checkpoint,
+            seen=seen,
+            gemms=gemms,
+            inputs=inputs,
         )
 
     return make
@@ -458,3 +473,134 @@ def test_single_stream_front_merge_is_tp1_only(make_block, monkeypatch):
     assert not make_block(tp=2).moe._front_via_op
     monkeypatch.delenv("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE")
     assert not make_block(tp=1).moe._front_via_op
+
+
+# ATOM_KIMI_K3_MOE_KCONCAT: shared down_proj + routed up_proj as one GEMM along K.
+
+
+def _kconcat(make_block, monkeypatch, **kwargs):
+    monkeypatch.setenv("ATOM_KIMI_K3_MOE_KCONCAT", "1")
+    block = make_block(**kwargs)
+    block.load()
+    return block
+
+
+def _gemm_input(block, weight):
+    """What the GEMM over ``weight`` read in the last run."""
+    return next(
+        x
+        for w, x in zip(block.gemms, block.inputs)
+        if w.data_ptr() == weight.data_ptr() and w.shape == weight.shape
+    )
+
+
+@pytest.mark.parametrize("tokens", [5, 4096])  # the merged front, then the split one
+def test_kconcat_is_the_fp64_sum_of_the_two_gemms_rounded_once(
+    make_block, monkeypatch, tokens
+):
+    """The block's one addend: one GEMM whose input halves are what the shared
+    down_proj and the routed up_proj read, and whose output is their FP64 sum
+    rounded to BF16 once. The two linears keep their weights as its columns."""
+    block = _kconcat(make_block, monkeypatch, tp=1)
+    moe = block.moe
+    down, up = moe.shared_experts.down_proj.weight, moe.routed_expert_up_proj.weight
+    w, cols = moe.kconcat.weight, down.shape[1]
+    assert w.shape == (16, cols + up.shape[1]) and not moe._use_dual_stream
+    for name, view, start in (
+        ("shared_experts.down_proj.weight", down, 0),
+        ("routed_expert_up_proj.weight", up, cols),
+    ):
+        assert view.untyped_storage().data_ptr() == w.untyped_storage().data_ptr()
+        assert view.storage_offset() == start
+        assert torch.equal(view, block.checkpoint[name])
+    x = torch.randint(-2, 3, (tokens, 16), generator=torch.Generator().manual_seed(1))
+    x = x.bfloat16()
+    block.gemms.clear()
+    block.inputs.clear()
+    out, shared = moe.traced_forward(x)
+    assert shared is None
+    assert block.gemms[-1] is w and sum(g is w for g in block.gemms) == 1
+    assert len(block.gemms) == (2 if tokens < 4096 else 4)
+    buf = block.inputs[-1]
+    moe.kconcat.weight = None  # the split path: the two GEMMs this replaces
+    block.gemms.clear()
+    block.inputs.clear()
+    moe.split_moe_forward(x)
+    moe.kconcat.weight = w
+    act, normed = _gemm_input(block, down), _gemm_input(block, up)
+    assert torch.equal(buf[:, :cols], act) and torch.equal(buf[:, cols:], normed)
+    ref = act.double() @ down.double().T + normed.double() @ up.double().T
+    assert torch.equal(out, ref.bfloat16())
+
+
+def test_kconcat_is_off_by_default(make_block, monkeypatch):
+    monkeypatch.delenv("ATOM_KIMI_K3_MOE_KCONCAT", raising=False)
+    block = make_block(tp=1)
+    block.load()
+    moe = block.moe
+    assert moe.kconcat is None
+    for linear in (moe.shared_experts.down_proj, moe.routed_expert_up_proj):
+        assert linear.weight.is_contiguous()
+    _, shared = moe.traced_forward(torch.ones(5, 16).bfloat16())
+    assert shared is not None
+
+
+def test_kconcat_refuses_tp_above_one(make_block, monkeypatch):
+    """At TP > 1 the shared down_proj's output is a partial sum, the routed one not."""
+    monkeypatch.setenv("ATOM_KIMI_K3_MOE_KCONCAT", "1")
+    assert make_block(tp=2).moe.kconcat is None
+
+
+def test_kconcat_runs_apart_without_a_plain_bf16_weight(make_block, monkeypatch):
+    """Refused at load: the two GEMMs run apart, and the op sums them (one addend)."""
+    monkeypatch.setenv("ATOM_KIMI_K3_MOE_KCONCAT", "1")
+    block = make_block(tp=1)
+    up = block.moe.routed_expert_up_proj
+    up.weight.data = up.weight.float()
+    block.load()
+    assert block.moe.kconcat.weight is None
+    x = torch.ones(5, 16).bfloat16()
+    out, shared = block.moe.traced_forward(x)
+    routed, shared_out = block.moe.split_moe_forward(x)
+    assert shared is None and torch.equal(out, routed + shared_out)
+
+
+@pytest.mark.parametrize("hip", [True, False])
+def test_routed_norm_writes_its_columns(modules, monkeypatch, hip):
+    """AITER's HIP RMSNorm writes the buffer's columns in place; any other input is
+    normed and copied there. The other columns stay untouched."""
+    import sys
+
+    eps = []
+
+    def rmsnorm(out, x, weight, epsilon):
+        eps.append(epsilon)
+        out.copy_(x * weight)
+
+    rms = SimpleNamespace(_use_hip_common=lambda x, sensitive: hip, rmsnorm=rmsnorm)
+    monkeypatch.setitem(sys.modules, "aiter.ops.rmsnorm", rms)
+    norm = _Kernel()
+    norm.fn, norm.weight, norm.eps = (lambda x: x * 3), torch.full((8,), 2.0), 0.5
+    buf = torch.zeros(4, 12)
+    modules.kimi._routed_norm_into(norm, torch.ones(4, 8), buf[:, 4:])
+    assert torch.equal(buf[:, 4:], torch.full((4, 8), 2.0 if hip else 3.0))
+    assert not buf[:, :4].any() and eps == ([0.5] if hip else [])
+
+
+@pytest.mark.parametrize("small", [None, True, False])
+def test_situ_writes_strided_columns(modules, monkeypatch, small):
+    """`situ_and_mul(out=)` fills a column block of a wider buffer: situ.hip where it
+    takes the call (`small`), else the stock kernel (here the torch one)."""
+    act = modules.ops.activations
+    monkeypatch.setattr(act, "_HAS_TRITON", False)
+    if small is not None:
+        monkeypatch.setattr(act.k31_small, "situ_serves", lambda *a: True)
+        into = lambda x, b, lb, out: small and out.fill_(7) is not None
+        monkeypatch.setattr(act.k31_small, "situ_and_mul_into", into)
+    x = torch.randn(6, 16, generator=torch.Generator().manual_seed(0)).bfloat16()
+    want = act._situ_and_mul_torch(x, 4.0, 25.0)
+    buf = torch.zeros(6, 12, dtype=torch.bfloat16)
+    got = act.situ_and_mul(x, 4.0, 25.0, out=buf[:, 2:10])
+    assert got.data_ptr() == buf[:, 2:10].data_ptr()
+    assert torch.equal(buf[:, 2:10], torch.full_like(want, 7) if small else want)
+    assert not buf[:, :2].any() and not buf[:, 10:].any()

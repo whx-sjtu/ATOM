@@ -63,6 +63,7 @@ def test_acceptance_length_does_not_key_the_compile_cache():
         ("ATOM_STREAM_GEMM", "1"),
         ("ATOM_KIMI_K3_FUSED_LAUNCHES", "1"),
         ("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE", "1"),
+        ("ATOM_KIMI_K3_MOE_KCONCAT", "1"),
         ("ATOM_K31_DSA_FOLD", "front"),
         ("ATOM_K31_SMALL", "q,situ"),
     ],

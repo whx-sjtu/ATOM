@@ -259,27 +259,43 @@ if _HAS_TRITON:
 
 @mark_trace
 def situ_and_mul(
-    x: torch.Tensor, beta: float, linear_beta: float | None
+    x: torch.Tensor,
+    beta: float,
+    linear_beta: float | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """SiTUv2 gated activation over the last dim (x[..., :D] gate, x[..., D:] up)."""
+    """SiTUv2 gated activation over the last dim (x[..., :D] gate, x[..., D:] up).
+
+    ``out``: a [M, D] tensor to write and return, whose rows may be strided (the
+    columns of a wider buffer); eager callers only (it is written in place)."""
     *lead, two_d = x.shape
     assert two_d % 2 == 0
     d = two_d // 2
     x2 = x.reshape(-1, two_d)
     if k31_small.situ_serves(x2, beta, linear_beta):
-        return k31_small.situ_and_mul(x2, beta, linear_beta).reshape(*lead, d)
+        if out is None:
+            return k31_small.situ_and_mul(x2, beta, linear_beta).reshape(*lead, d)
+        if k31_small.situ_and_mul_into(x2, beta, linear_beta, out):
+            return out
     m = x2.shape[0]
     if not _HAS_TRITON or m == 0:
-        return _situ_and_mul_torch(x, beta, linear_beta)
+        y = _situ_and_mul_torch(x, beta, linear_beta)
+        return y if out is None else out.copy_(y.reshape(out.shape))
+    if out is not None:
+        return situ_and_mul_triton(x2, beta, linear_beta, out)
     return situ_and_mul_triton(x2, beta, linear_beta).reshape(*lead, d)
 
 
 def situ_and_mul_triton(
-    x2: torch.Tensor, beta: float, linear_beta: float | None
+    x2: torch.Tensor,
+    beta: float,
+    linear_beta: float | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``situ_and_mul`` of [M, 2 D] rows on the Triton kernel."""
+    """``situ_and_mul`` of [M, 2 D] rows on the Triton kernel, into ``out`` [M, D]
+    (rows may be strided) when given."""
     m, d = x2.shape[0], x2.shape[1] // 2
-    y = torch.empty((m, d), dtype=x2.dtype, device=x2.device)
+    y = torch.empty((m, d), dtype=x2.dtype, device=x2.device) if out is None else out
     BLOCK = 1024
     grid = (m, triton.cdiv(d, BLOCK))
     has_linear = linear_beta is not None

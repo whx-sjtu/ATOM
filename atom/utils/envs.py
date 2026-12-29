@@ -1792,6 +1792,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE": lambda: (
         os.getenv("ATOM_KIMI_K3_SINGLE_STREAM_FRONT_MERGE", "0") == "1"
     ),
+    # Kimi-K3 at TP1 with BF16 shared down_proj and routed up_proj: hold the two
+    # weights side by side along K after loading ([7168, 6144 + 3584] on K3.1) and run
+    # them as one GEMM over [SiTU(gate_up) | norm(routed)], whose output is routed +
+    # shared in one FP32 sum (one BF16 rounding instead of two), so the next attention
+    # residual folds one addend. The MoE block then runs inside its opaque op on one
+    # stream. Changes numerics; off by default.
+    "ATOM_KIMI_K3_MOE_KCONCAT": lambda: (
+        os.getenv("ATOM_KIMI_K3_MOE_KCONCAT", "0") == "1"
+    ),
     # Kimi-K3's KDA decode / verify step under ReplaySSM (gfx950, bf16 projections,
     # fp32 state pool) in one FlyDSL launch from the in_proj output to o_proj's
     # input: conv, f_b_proj, gate, recurrence and output norm. The recurrence

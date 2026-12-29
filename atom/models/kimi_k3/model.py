@@ -8,6 +8,7 @@ weights live under ``language_model.*`` in the checkpoint, so this module keeps
 the same object hierarchy and skips the vision tower/projector tensors.
 """
 
+import importlib
 import logging
 import math
 import weakref
@@ -498,6 +499,73 @@ class MergedBF16Linears(nn.Module):
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
 
 
+class KConcatBF16Linears(nn.Module):
+    """ATOM_KIMI_K3_MOE_KCONCAT: BF16 linears whose outputs are summed, as one weight
+    of their columns side by side ([7168, 6144 + 3584] for K3.1's shared down_proj and
+    routed up_proj): one GEMM over their inputs laid side by side gives the sum.
+
+    The post-load hook builds `weight` and points each linear's weight at its
+    columns, so the pair costs no memory more; registered after the linears, as
+    `MergedBF16Linears` is. When either is not a plain BF16 GEMM by then, `weight`
+    stays None and the owner runs them apart (said once)."""
+
+    def __init__(self, linears: Callable[[], tuple[nn.Module, ...]]):
+        super().__init__()
+        self.linears = linears
+        self.weight: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        if self.weight is not None:
+            return
+        linears = self.linears()
+        weights = [linear.weight for linear in linears]
+        if not all(
+            type(linear) in (RowParallelLinear, ReplicatedLinear)
+            and linear.quant_type.value == QuantType.No.value
+            and linear.native_a8_group_rows is None
+            and not linear.is_output_padded
+            and not linear.reduce_results
+            and linear.bias is None
+            and w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and w.shape == (linear.output_size, linear.input_size)
+            and w.shape[0] == weights[0].shape[0]
+            and w.device == weights[0].device
+            for linear, w in zip(linears, weights)
+        ):
+            _kconcat_say(logging.WARNING, "off: the linears are not all plain BF16")
+            return
+        self.weight = torch.cat(weights, dim=1)
+        columns = self.weight.split([w.shape[1] for w in weights], dim=1)
+        for w, merged_columns in zip(weights, columns):
+            w.data = merged_columns
+        _kconcat_say(logging.INFO, f"one GEMM of K {list(self.weight.shape)}")
+
+
+_kconcat_said: set[str] = set()
+
+
+def _kconcat_say(level: int, what: str) -> None:
+    """An ATOM_KIMI_K3_MOE_KCONCAT line, once a process (the checks grep for them)."""
+    if what not in _kconcat_said:
+        _kconcat_said.add(what)
+        logging.getLogger("atom").log(level, "ATOM_KIMI_K3_MOE_KCONCAT: %s", what)
+
+
+def _routed_norm_into(norm: nn.Module, x: torch.Tensor, out: torch.Tensor) -> None:
+    """``norm(x)`` into ``out``, columns of the K-concat buffer: AITER's HIP RMSNorm,
+    the kernel `rmsnorm2d_fwd` runs for this input, takes the row stride. Any other
+    input costs a copy of the normed rows (said once)."""
+    aiter_rmsnorm = importlib.import_module("aiter.ops.rmsnorm")
+    sensitive = int(envs.ATOM_USE_MODEL_SENSITIVE_RMSNORM)
+    use_hip = getattr(aiter_rmsnorm, "_use_hip_common", None)
+    if use_hip is not None and use_hip(x, sensitive):
+        aiter_rmsnorm.rmsnorm(out, x, norm.weight, norm.eps)
+        return
+    _kconcat_say(logging.WARNING, "routed norm copied into the GEMM input")
+    out.copy_(norm(x))
+
+
 # At this many rows and above the front runs main's split projections. Timed
 # on TP8 gfx950 prefill: merged faster at 1.9K and 3.3K rows; the split row
 # tail (`row_sharded_moe`) faster at 8.9K (+0.55% TTFT merged); 3.3K-4095 not
@@ -669,15 +737,31 @@ class KimiSparseMoeBlock(nn.Module):
         # first merged step: the runner attaches SP MegaMoE after loading.
         self._experts_take_views: bool | None = None
 
+        tbo_enabled = get_current_atom_config().enable_tbo
+        # ATOM_KIMI_K3_MOE_KCONCAT; registered after the linears it joins.
+        self.kconcat = None
+        if envs.ATOM_KIMI_K3_MOE_KCONCAT:
+            why = self._kconcat_refusal(quant_config, prefix, tbo_enabled)
+            if why:
+                _kconcat_say(logging.WARNING, f"off: {why}")
+            else:
+                self.kconcat = KConcatBF16Linears(
+                    lambda: (
+                        self.shared_experts.down_proj,
+                        self.routed_expert_up_proj,
+                    )
+                )
+
         # Dual-stream gate: overlap the shared-expert GEMMs (on alt_stream) with
         # the routed-expert path (on the main stream). Only meaningful when a
         # shared branch exists and an alt_stream was threaded in. TBO already
-        # provides its own overlap, so the two are mutually exclusive.
+        # provides its own overlap, so the two are mutually exclusive. The K-concat
+        # GEMM needs both branches, so nothing is left to overlap under it.
         self._dual_stream_token_threshold = envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
         self._dual_stream_decode_token_threshold = self._dual_stream_token_threshold
-        tbo_enabled = get_current_atom_config().enable_tbo
         self._use_dual_stream = (
             self.shared_experts is not None
+            and self.kconcat is None
             and self.alt_stream is not None
             and envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
             and not tbo_enabled
@@ -706,7 +790,7 @@ class KimiSparseMoeBlock(nn.Module):
         )
         if tp1_front:
             self._front_merge_max_rows = _FRONT_MERGE_MAX_ROWS_TP1
-        if self._use_dual_stream or self._front_via_op:
+        if self._use_dual_stream or self._front_via_op or self.kconcat is not None:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
             cc = get_current_atom_config().compilation_config
@@ -723,6 +807,27 @@ class KimiSparseMoeBlock(nn.Module):
         self._defer_shared_add = self.shared_experts is not None and (
             self.use_latent_moe or self.tp_size == 1
         )
+
+    def _kconcat_refusal(
+        self, quant_config: QuantizationConfig | None, prefix: str, tbo: bool
+    ) -> str:
+        """Why ATOM_KIMI_K3_MOE_KCONCAT cannot serve this block, or ''."""
+        if not (
+            self.use_latent_moe
+            and self.shared_experts is not None
+            and self.routed_expert_norm is not None
+        ):
+            return "not a latent MoE with shared experts and a routed norm"
+        if self.tp_size != 1:
+            # the shared down_proj's output is a partial sum at TP > 1, the routed one not
+            return f"TP {self.tp_size}"
+        if tbo:
+            return "TBO"
+        for name in ("shared_experts.down_proj", "routed_expert_up_proj"):
+            quant_type, _ = effective_layer_quant(quant_config, f"{prefix}.{name}")
+            if quant_type.value != QuantType.No.value:
+                return f"{name} is quantized"
+        return ""
 
     def _fuses_front(self, num_tokens: int) -> bool:
         """Whether `_fused_front` has a kernel for a step of ``num_tokens`` rows,
@@ -857,6 +962,10 @@ class KimiSparseMoeBlock(nn.Module):
         therefore treat ``first`` as the whole result and not as a routed
         partial that is still owed a shared add.
         """
+        if self.kconcat is not None:
+            # One GEMM sums the branches: one addend for the next attn_res. Eager,
+            # inside the opaque op: Dynamo never sees the buffer's column writes.
+            return maybe_dual_stream_forward_op(hidden_states, self.prefix), None
         if self._use_dual_stream:
             if self._defer_shared_add:
                 # maybe_dual_stream_split_forward hands both branches back unsummed,
@@ -1002,11 +1111,14 @@ class KimiSparseMoeBlock(nn.Module):
         legal. See `forward` for why the add is worth deferring.
         `merge_front`: the caller runs eagerly (inside an opaque op), so the
         merged front's per-step row bound is decided per step."""
-        if (
+        merged = (
             merge_front
             and not self._fuses_front(hidden_states.shape[0])
             and _front_merged(self, hidden_states)
-        ):
+        )
+        if self.kconcat is not None and self.kconcat.weight is not None:
+            return self._kconcat_forward(hidden_states, merged), None
+        if merged:
             gate_up, router_logits, routed_input = self._front(hidden_states)
             if self.tp_size > 1 and self.shared_experts.down_proj.supports_out():
                 return self._one_reduce_split(
@@ -1047,6 +1159,36 @@ class KimiSparseMoeBlock(nn.Module):
         if self.tp_size > 1:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
         return routed_output, None
+
+    def _kconcat_forward(
+        self, hidden_states: torch.Tensor, merged: bool
+    ) -> torch.Tensor:
+        """ATOM_KIMI_K3_MOE_KCONCAT, TP1: routed + shared as one GEMM of
+        [SiTU(gate_up) | norm(routed)] and [W_down | W_up]: one FP32 sum, one BF16
+        rounding. Both halves are written into their columns of one buffer; the
+        routed half first, so the latent rows are gone before gate_up is made."""
+        if merged:
+            gate_up, router_logits, routed_input = self._front(hidden_states)
+        else:
+            gate_up = None
+            router_logits, routed_input = self._router_and_down_proj(hidden_states)
+        routed = self.experts(routed_input, router_logits)
+        del routed_input
+        shared = self.shared_experts
+        cols = shared.down_proj.weight.shape[1]
+        x = hidden_states.new_empty(
+            hidden_states.shape[0], self.kconcat.weight.shape[1]
+        )
+        _routed_norm_into(self.routed_expert_norm, routed, x[:, cols:])
+        del routed
+        if gate_up is None:
+            gate_up = shared.gate_up_proj(hidden_states)
+        from atom.model_ops.kimi_k3 import situ_and_mul
+
+        act = shared.act_fn
+        situ_and_mul(gate_up, act.beta, act.linear_beta, out=x[:, :cols])
+        del gate_up
+        return tgemm.mm(x, self.kconcat.weight, otype=dtypes.bf16)
 
     def _one_reduce_split(
         self,

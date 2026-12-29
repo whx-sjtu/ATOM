@@ -64,6 +64,12 @@ def test_off_by_default(small):
     assert not small.situ_serves(
         torch.zeros(256, 12288, dtype=torch.bfloat16), 4.0, 25.0
     )
+    assert not small.situ_and_mul_into(  # ATOM_KIMI_K3_MOE_KCONCAT's columns
+        torch.zeros(1024, 12288, dtype=torch.bfloat16),
+        4.0,
+        25.0,
+        torch.zeros(1024, 9728, dtype=torch.bfloat16)[:, :6144],
+    )
 
 
 def test_declines_cpu_tensors_other_shapes_and_few_rows(small):
@@ -79,6 +85,8 @@ def test_declines_cpu_tensors_other_shapes_and_few_rows(small):
     assert not small.situ_serves(x, 4.0, None)
     assert not small.situ_serves(x[:, :12280], 4.0, 25.0)
     assert not small.situ_serves(x.float(), 4.0, 25.0)
+    out = torch.zeros(1024, 9728, dtype=torch.bfloat16)[:, :6144]  # no table on a CPU
+    assert not small.situ_and_mul_into(x.repeat(4, 1), 4.0, 25.0, out)
 
 
 def test_vg_declines_bf16_x_few_rows_and_no_gate(small):

@@ -243,6 +243,7 @@ def test_local_row_sum_matches_prefix_first_fp32_fold(
 def test_post_attention_and_nested_split_use_direct_eager_callers(monkeypatch):
     x = torch.ones(2, HIDDEN)
     block = SimpleNamespace(
+        kconcat=None,
         _use_dual_stream=True,
         _defer_shared_add=True,
         _dual_stream_token_threshold=4,

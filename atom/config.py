@@ -4687,6 +4687,10 @@ class Config:
         # have without it.
         if envs.ATOM_KIMI_K3_RES_BANKS:
             factors.append("k3_res_banks")
+        # ATOM_KIMI_K3_MOE_KCONCAT: the MoE block's other opaque op, and one addend
+        # for the next attention residual instead of two.
+        if envs.ATOM_KIMI_K3_MOE_KCONCAT:
+            factors.append("k3_moe_kconcat")
         # Switches under which the traced graph calls other ops: the dense MLP's one
         # launch, the MoE front and the MLA half inside opaque ops, the SiTU gate.
         ops = (

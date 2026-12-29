@@ -320,24 +320,33 @@ def _situ_fake(x, beta: float, linear_beta: float):
 @torch_compile_guard(gen_fake=_situ_fake, mutates_args=[])
 def situ_and_mul(x: torch.Tensor, beta: float, linear_beta: float) -> torch.Tensor:
     """SiTUv2 of ``x`` [T, 2 D] bf16; the Triton kernel for few rows."""
-    t, d = x.shape[0], x.shape[1] // 2
     out = _situ_fake(x, beta, linear_beta)
-    if t == 0:
+    if x.shape[0] == 0 or situ_and_mul_into(x, beta, linear_beta, out):
         return out
+    from atom.model_ops.kimi_k3.activations import situ_and_mul_triton
+
+    return situ_and_mul_triton(x, beta, linear_beta)
+
+
+def situ_and_mul_into(
+    x: torch.Tensor, beta: float, linear_beta: float, out: torch.Tensor
+) -> bool:
+    """``situ_and_mul`` written into ``out`` [T, D], whose rows may be strided (16-byte
+    aligned); False for a call situ.hip does not take, which the caller then runs on
+    the Triton kernel. Eager only: it writes ``out`` in place."""
+    t, d = x.shape[0], x.shape[1] // 2
     table = None
     if t * d >= _SITU_MIN and _serves("situ", t) and _aligned(x) and _aligned(out):
         table = _situ_table(beta, linear_beta, x.device.index or 0)
     if table is None:
-        from atom.model_ops.kimi_k3.activations import situ_and_mul_triton
-
-        return situ_and_mul_triton(x, beta, linear_beta)
+        return False
     waves = min(t * (d // _SITU_CHUNK), 256 * _SITU_WAVES)
     values = [_ptr(x), _long(x.stride(0) * 2), _ptr(out), _long(out.stride(0) * 2)]
     values += [_ptr(table), ctypes.c_int(t), ctypes.c_int(d)]
     function = _function("situ", x.device.index or 0)
     groups = -(-waves // _SITU_WAVES)
     _launch(function, x.device, groups, 64 * _SITU_WAVES, values)
-    return out
+    return True
 
 
 def _hook_scale_sort() -> None:

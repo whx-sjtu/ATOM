@@ -198,6 +198,7 @@ def _moe_block(**attributes):
             "experts": _Experts(),
             "shared_experts": _MLP(),
             "front_proj": None,
+            "kconcat": None,
             "alt_stream": object(),
             "_experts_take_views": None,
             "_use_dual_stream": False,
