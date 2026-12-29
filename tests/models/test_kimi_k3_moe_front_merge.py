@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Real MoE construction/loading with small CPU tensors and observed consumers."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from enum import Enum
 from types import SimpleNamespace
 
@@ -531,6 +531,39 @@ def test_kconcat_is_the_fp64_sum_of_the_two_gemms_rounded_once(
     assert torch.equal(buf[:, :cols], act) and torch.equal(buf[:, cols:], normed)
     ref = act.double() @ down.double().T + normed.double() @ up.double().T
     assert torch.equal(out, ref.bfloat16())
+
+
+def test_kconcat_overlaps_the_shared_half_at_the_dual_stream_rows(
+    make_block, monkeypatch
+):
+    """At the dual-stream rows the shared gate_up and SiTU run on alt_stream, beside
+    the routed path, into the same buffer: the same one GEMM, the same bits."""
+    block = _kconcat(make_block, monkeypatch, tp=1)
+    moe = block.moe
+    x = torch.randint(-2, 3, (5, 16), generator=torch.Generator().manual_seed(1))
+    x = x.bfloat16()
+    want, _ = moe.traced_forward(x)
+    on_alt, joins = [], []
+    alt = SimpleNamespace(wait_stream=lambda other: None)
+    main = SimpleNamespace(wait_stream=lambda other: joins.append(other))
+
+    @contextmanager
+    def stream(s):
+        assert s is alt
+        on_alt.append(len(block.gemms))
+        yield
+        on_alt.append(len(block.gemms))
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main)
+    monkeypatch.setattr(torch.cuda, "stream", stream)
+    moe.alt_stream, moe._use_dual_stream = alt, True
+    moe._dual_stream_token_threshold = moe._dual_stream_decode_token_threshold = 8
+    block.gemms.clear()
+    out, shared = moe.traced_forward(x)
+    gate_up = moe.shared_experts.gate_up_proj.weight
+    assert shared is None and torch.equal(out, want) and joins == [alt]
+    assert [w.data_ptr() for w in block.gemms[slice(*on_alt)]] == [gate_up.data_ptr()]
+    assert block.gemms[-1] is moe.kconcat.weight and len(block.gemms) == 4
 
 
 def test_kconcat_is_off_by_default(make_block, monkeypatch):

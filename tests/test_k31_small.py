@@ -87,6 +87,17 @@ def test_declines_cpu_tensors_other_shapes_and_few_rows(small):
     assert not small.situ_serves(x.float(), 4.0, 25.0)
     out = torch.zeros(1024, 9728, dtype=torch.bfloat16)[:, :6144]  # no table on a CPU
     assert not small.situ_and_mul_into(x.repeat(4, 1), 4.0, 25.0, out)
+    # what situ_serves refuses, or an out of another shape, never reaches situ.hip
+    small._aligned = lambda t: True
+    small._situ_table = lambda *a: pytest.fail("situ.hip took the call")
+    x = x.repeat(4, 1)
+    for args in (
+        (x, 4.0, None, out),
+        (x[:, :12280], 4.0, 25.0, out[:, :6140]),
+        (x, 4.0, 25.0, out[:, :6000]),
+        (x, 4.0, 25.0, out.float()),
+    ):
+        assert not small.situ_and_mul_into(*args)
 
 
 def test_vg_declines_bf16_x_few_rows_and_no_gate(small):

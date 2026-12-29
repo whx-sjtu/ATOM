@@ -46,8 +46,10 @@ def test_rmsnorm_into_its_columns_is_bit_identical():
     assert buf[:, :SHARED].isnan().all()
 
 
-def test_one_gemm_is_the_fp64_sum_rounded_once():
-    buf = torch.randn(T, SHARED + LATENT, **BF)
+# the passes' sizes the PP prefill runs, each on its own tuned row when the table is in
+@pytest.mark.parametrize("m", [1024, 2048, 4096, 5120, 8192, 10240, 15360, 16384])
+def test_one_gemm_is_the_fp64_sum_rounded_once(m):
+    buf = torch.randn(m, SHARED + LATENT, **BF)
     w = torch.randn(HIDDEN, SHARED + LATENT, **BF) * 0.02
     got = tgemm.mm(buf, w, otype=torch.bfloat16).float()
     ref = buf.double() @ w.double().T

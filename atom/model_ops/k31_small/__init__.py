@@ -335,6 +335,13 @@ def situ_and_mul_into(
     aligned); False for a call situ.hip does not take, which the caller then runs on
     the Triton kernel. Eager only: it writes ``out`` in place."""
     t, d = x.shape[0], x.shape[1] // 2
+    # situ.hip writes whole chunks: a D off the chunk would spill past out's columns
+    if (
+        not situ_serves(x, beta, linear_beta)
+        or out.shape != (t, d)
+        or out.dtype != x.dtype
+    ):
+        return False
     table = None
     if t * d >= _SITU_MIN and _serves("situ", t) and _aligned(x) and _aligned(out):
         table = _situ_table(beta, linear_beta, x.device.index or 0)

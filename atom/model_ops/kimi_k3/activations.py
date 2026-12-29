@@ -272,6 +272,7 @@ def situ_and_mul(
     assert two_d % 2 == 0
     d = two_d // 2
     x2 = x.reshape(-1, two_d)
+    assert out is None or out.shape == (x2.shape[0], d)
     if k31_small.situ_serves(x2, beta, linear_beta):
         if out is None:
             return k31_small.situ_and_mul(x2, beta, linear_beta).reshape(*lead, d)

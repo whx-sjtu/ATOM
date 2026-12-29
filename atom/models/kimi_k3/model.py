@@ -755,13 +755,12 @@ class KimiSparseMoeBlock(nn.Module):
         # Dual-stream gate: overlap the shared-expert GEMMs (on alt_stream) with
         # the routed-expert path (on the main stream). Only meaningful when a
         # shared branch exists and an alt_stream was threaded in. TBO already
-        # provides its own overlap, so the two are mutually exclusive. The K-concat
-        # GEMM needs both branches, so nothing is left to overlap under it.
+        # provides its own overlap, so the two are mutually exclusive. Under the
+        # K-concat GEMM the shared gate_up and SiTU still overlap the routed path.
         self._dual_stream_token_threshold = envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
         self._dual_stream_decode_token_threshold = self._dual_stream_token_threshold
         self._use_dual_stream = (
             self.shared_experts is not None
-            and self.kconcat is None
             and self.alt_stream is not None
             and envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
             and not tbo_enabled
@@ -1161,12 +1160,31 @@ class KimiSparseMoeBlock(nn.Module):
         return routed_output, None
 
     def _kconcat_forward(
-        self, hidden_states: torch.Tensor, merged: bool
+        self,
+        hidden_states: torch.Tensor,
+        merged: bool,
+        alt: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """ATOM_KIMI_K3_MOE_KCONCAT, TP1: routed + shared as one GEMM of
         [SiTU(gate_up) | norm(routed)] and [W_down | W_up]: one FP32 sum, one BF16
         rounding. Both halves are written into their columns of one buffer; the
-        routed half first, so the latent rows are gone before gate_up is made."""
+        routed half first, so the latent rows are gone before gate_up is made.
+        With ``alt`` (the dual-stream rows) the shared half runs on it, beside the
+        routed path, as `_dual_stream_split` runs the shared experts."""
+        from atom.model_ops.kimi_k3 import situ_and_mul
+
+        shared, act = self.shared_experts, self.shared_experts.act_fn
+        cols = shared.down_proj.weight.shape[1]
+        shape = (hidden_states.shape[0], self.kconcat.weight.shape[1])
+        if alt is not None:
+            x = hidden_states.new_empty(shape)
+            # after x is allocated: alt's writes are ordered behind its last use
+            current = torch.cuda.current_stream()
+            alt.wait_stream(current)
+            with torch.cuda.stream(alt):
+                gate_up = shared.gate_up_proj(hidden_states)
+                situ_and_mul(gate_up, act.beta, act.linear_beta, out=x[:, :cols])
+                del gate_up
         if merged:
             gate_up, router_logits, routed_input = self._front(hidden_states)
         else:
@@ -1174,20 +1192,17 @@ class KimiSparseMoeBlock(nn.Module):
             router_logits, routed_input = self._router_and_down_proj(hidden_states)
         routed = self.experts(routed_input, router_logits)
         del routed_input
-        shared = self.shared_experts
-        cols = shared.down_proj.weight.shape[1]
-        x = hidden_states.new_empty(
-            hidden_states.shape[0], self.kconcat.weight.shape[1]
-        )
+        if alt is None:  # after the experts: the buffer is not live beside them
+            x = hidden_states.new_empty(shape)
         _routed_norm_into(self.routed_expert_norm, routed, x[:, cols:])
         del routed
-        if gate_up is None:
-            gate_up = shared.gate_up_proj(hidden_states)
-        from atom.model_ops.kimi_k3 import situ_and_mul
-
-        act = shared.act_fn
-        situ_and_mul(gate_up, act.beta, act.linear_beta, out=x[:, :cols])
-        del gate_up
+        if alt is not None:
+            current.wait_stream(alt)
+        else:
+            if gate_up is None:
+                gate_up = shared.gate_up_proj(hidden_states)
+            situ_and_mul(gate_up, act.beta, act.linear_beta, out=x[:, :cols])
+            del gate_up
         return tgemm.mm(x, self.kconcat.weight, otype=dtypes.bf16)
 
     def _one_reduce_split(
@@ -1218,6 +1233,8 @@ class KimiSparseMoeBlock(nn.Module):
 
     def dual_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Summed dual-stream dispatch target, for callers that cannot defer."""
+        if self.kconcat is not None and self.kconcat.weight is not None:
+            return self._kconcat_forward(hidden_states, False, self.alt_stream)
         routed, shared = self._dual_stream_split(hidden_states)
         return routed if shared is None else routed + shared
 
