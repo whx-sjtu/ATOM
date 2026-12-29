@@ -23,6 +23,8 @@ logger = logging.getLogger("atom")
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 _HIP_DEVICE_MALLOC_DEFAULT = 0x0
 SLOTS = envs.ATOM_PP_IPC_SLOTS  # 3 unless ATOM_PP_IPC_SLOTS says otherwise (>= 2)
+# The last stage's ring (ATOM_PP_IPC_SLOTS_LAST, >= 1): no stage waits behind it.
+SLOTS_LAST = envs.ATOM_PP_IPC_SLOTS_LAST or SLOTS
 _BANK_KEY = "block_residual"
 # Records per interprocess event before it is replaced (fails at 33).
 EVENT_USES = 16
@@ -157,10 +159,10 @@ class _Rotating:
     """One interprocess event per slot this side records, replaced every
     ``EVENT_USES`` records; the new handle travels with the message it orders."""
 
-    def __init__(self, retired: _Retired):
+    def __init__(self, retired: _Retired, slots: int):
         self.retired = retired
-        self.events = [None] * SLOTS
-        self.uses = [0] * SLOTS
+        self.events = [None] * slots
+        self.uses = [0] * slots
         self.created = 0
 
     def record(self, k: int, stream) -> bytes | None:
@@ -182,10 +184,10 @@ class _Rotating:
 class _Opened:
     """The peer's interprocess events this side waits on, one per slot."""
 
-    def __init__(self, device, retired: _Retired):
+    def __init__(self, device, retired: _Retired, slots: int):
         self.device = device
         self.retired = retired
-        self.events = [None] * SLOTS
+        self.events = [None] * slots
 
     def wait(self, k: int, handle: bytes | None, stream) -> None:
         if handle is not None:
@@ -213,11 +215,11 @@ class _Flags:
 
     created = 0
 
-    def __init__(self, hip, base: int, kind: str):
+    def __init__(self, hip, base: int, kind: str, slots: int):
         self.hip = hip
-        first = _FLAG_KINDS.index(kind) * SLOTS
-        self.at = [base + (first + k) * _FLAG_STRIDE for k in range(SLOTS)]
-        self.seq = [0] * SLOTS
+        first = _FLAG_KINDS.index(kind) * slots
+        self.at = [base + (first + k) * _FLAG_STRIDE for k in range(slots)]
+        self.seq = [0] * slots
         self.events = []
 
     def _next(self, k: int) -> int:
@@ -255,7 +257,7 @@ class _End:
         their /dev/shm segments (a killed process leaves its live ones)."""
         torch.cuda.synchronize(self.device)
         for events in (self.ready, self.aux_ready, self.consumed):
-            events.events = [None] * SLOTS  # `_Flags` holds none
+            events.events = [None] * self.slots  # `_Flags` holds none
         self.retired.items.clear()
 
 
@@ -297,7 +299,8 @@ class PPIpcReceiver(_End):
         self.key_offs = [sum(self.key_bytes[:j]) for j in range(len(self.layout))]
         self.aux_bytes = max_tokens * aux_cols * self.esize
         self.slot_bytes = sum(self.key_bytes) + self.aux_bytes
-        nbytes = SLOTS * self.slot_bytes
+        self.slots = SLOTS_LAST if pp.is_last_rank else SLOTS
+        nbytes = self.slots * self.slot_bytes
         # Never freed (the ring lives as long as the stage).
         ptr = HipRuntime().allocate_uncached(nbytes, _HIP_DEVICE_MALLOC_DEFAULT)
         self.buf = torch.as_tensor(DeviceBytes(ptr, nbytes), device=self.device)
@@ -305,7 +308,9 @@ class PPIpcReceiver(_End):
         flags = None
         if envs.ATOM_PP_IPC_FLAGS:
             # Uncached: the other GPU's writes must reach a kernel that polls.
-            at = HipRuntime().allocate_uncached(len(_FLAG_KINDS) * SLOTS * _FLAG_STRIDE)
+            at = HipRuntime().allocate_uncached(
+                len(_FLAG_KINDS) * self.slots * _FLAG_STRIDE
+            )
             flags = {
                 "handle": get_ipc_handle(get_allocation_base(at)),
                 "offset": at - get_allocation_base(at),
@@ -316,6 +321,7 @@ class PPIpcReceiver(_End):
                 "offset": ptr - base,
                 "flags": flags,
                 "slot_bytes": self.slot_bytes,
+                "slots": self.slots,
                 "keys": [k for k, _ in self.layout],
                 "key_bytes": self.key_bytes,
                 "key_offs": self.key_offs,
@@ -326,17 +332,17 @@ class PPIpcReceiver(_End):
         )
         self.retired = _Retired()
         if flags is None:
-            self.ready = _Opened(self.device, self.retired)
-            self.aux_ready = _Opened(self.device, self.retired)
-            self.consumed = _Rotating(self.retired)
+            self.ready = _Opened(self.device, self.retired, self.slots)
+            self.aux_ready = _Opened(self.device, self.retired, self.slots)
+            self.consumed = _Rotating(self.retired, self.slots)
         else:
             hip = _hip()
             self.ready, self.aux_ready, self.consumed = (
-                _Flags(hip, at, kind) for kind in _FLAG_KINDS
+                _Flags(hip, at, kind, self.slots) for kind in _FLAG_KINDS
             )
         self._aux = None  # (slot, rows, aux tensor, aux_ready handle)
         logger.info(
-            f"PP IPC receiver: {SLOTS} slots x {self.slot_bytes / 2**20:.0f} MiB"
+            f"PP IPC receiver: {self.slots} slots x {self.slot_bytes / 2**20:.0f} MiB"
             f" (aux {aux_cols} columns), ordered by "
             + ("flags in device memory" if flags else "interprocess events")
         )
@@ -412,19 +418,19 @@ class PPIpcSender(_End):
         self.hip = _hip()
         theirs = _recv_obj(self.dst, self.group)
         self.remote = open_ipc_handle(theirs["handle"]) + theirs["offset"]
-        self.slot_bytes = theirs["slot_bytes"]
+        self.slot_bytes, self.slots = theirs["slot_bytes"], theirs["slots"]
         self.keys, self.key_bytes = theirs["keys"], theirs["key_bytes"]
         self.key_offs, self.aux_bytes = theirs["key_offs"], theirs["aux_bytes"]
         self.retired = _Retired()
         flags = theirs["flags"]
         if flags is None:
-            self.consumed = _Opened(self.device, self.retired)
-            self.ready = _Rotating(self.retired)
-            self.aux_ready = _Rotating(self.retired)
+            self.consumed = _Opened(self.device, self.retired, self.slots)
+            self.ready = _Rotating(self.retired, self.slots)
+            self.aux_ready = _Rotating(self.retired, self.slots)
         else:
             at = open_ipc_handle(flags["handle"]) + flags["offset"]
             self.ready, self.aux_ready, self.consumed = (
-                _Flags(self.hip, at, kind) for kind in _FLAG_KINDS
+                _Flags(self.hip, at, kind, self.slots) for kind in _FLAG_KINDS
             )
         # High priority: its own hardware queue, so the copy's completion
         # barrier never sits in front of the next forward's kernels.
@@ -454,8 +460,8 @@ class PPIpcSender(_End):
         it), so they are this forward's fresh allocations, kept alive for the
         copy by `record_stream`, and no graph output buffer can overwrite them."""
         self.retired.reap()
-        k = self.sent % SLOTS
-        if self.sent >= SLOTS:
+        k = self.sent % self.slots
+        if self.sent >= self.slots:
             ack = _recv_obj(self.dst, self.group)
             assert ack["slot"] == k, (ack, k)
             self.consumed.wait(k, ack["consumed"], self.stream)
